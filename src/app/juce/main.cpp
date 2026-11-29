@@ -2516,7 +2516,7 @@ public:
                         "SQLiteの音色ライブラリの一部データを読み込めない可能性があります。\n"
                         "読み込めるデータは読み込んでいます。OKで起動を続けます。\n"
                         "この起動中は元のDBを保護するためライブラリの保存を行いません。"))
-                    .withButton("OK"),
+                    .withButton(juce::MessageBoxButtonOptions{"OK", 0}.withRole(juce::MessageBoxButtonRole::cancel)),
                 [this, command_line](int) {
                     continueInitialisation(command_line);
                 });
@@ -3555,10 +3555,8 @@ private:
                     + juce::String::fromUTF8(
                         "に保存していない変更があります。\n"
                         "保存せずに閉じますか？"))
-                .withButton(
-                    juce::String::fromUTF8("保存せず閉じる"))
-                .withButton(
-                    juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("保存せず閉じる"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(window.get()),
             [this, editor](int result) {
                 close_confirmation_pending_ = false;
@@ -3619,10 +3617,8 @@ private:
                     + unsaved_editors
                     + juce::String::fromUTF8(
                         "\n\n保存せずにアプリを終了しますか？"))
-                .withButton(
-                    juce::String::fromUTF8("保存せず終了"))
-                .withButton(
-                    juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("保存せず終了"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(confirmation_owner),
             [this](int result) {
                 close_confirmation_pending_ = false;

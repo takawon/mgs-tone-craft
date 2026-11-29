@@ -719,9 +719,8 @@ private:
                     + juce::String::fromUTF8(selected->c_str())
                     + juce::String::fromUTF8(
                         "」をすべての音色から削除しますか？"))
-                .withButton(juce::String::fromUTF8("削除"))
-                .withButton(
-                    juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("削除"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe, selected](int result) {
                 if (safe == nullptr || result != 1) {

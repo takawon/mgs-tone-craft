@@ -10116,8 +10116,8 @@ private:
                     layer_name
                     + juce::String::fromUTF8(
                         " とそのエンベロープを削除しますか？"))
-                .withButton(juce::String::fromUTF8("削除"))
-                .withButton(juce::String::fromUTF8("キャンセル")),
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("削除"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel)),
             [safe = juce::Component::SafePointer<Impl>(this), layer_index, generation = dialog_generation_](
                 int result) {
                 if (safe != nullptr && result == 1 && safe->dialog_generation_ == generation) {

@@ -13,20 +13,15 @@ MGS Tone Craft本体のライセンスはAGPL-3.0-onlyです。全文は`LICENSE
 | 項目 | 値 |
 |---|---|
 | 取得方法 | CMake `FetchContent`（ソースツリーへvendorしない） |
-| 固定コミット | `91ad83ae34a81e0833b1a2b0866f54846370ae53`（JUCE 8.0.15） |
+| 固定コミット | `654bdbc7a9db0dae90849b44abe91f339e9f0768`（JUCE 9.0.6） |
 | ライセンス | AGPLv3 と商用ライセンスのデュアル。本プロジェクトはAGPLv3側で使用 |
 | 使用モジュール | `juce_gui_extra`、`juce_audio_utils`とその依存モジュール |
 
 - JUCEはAGPLv3の条件に従って使用し、本体をAGPL-3.0-onlyで配布する。商用ライセンスは使用しない。
-- JUCE 8.0.15はスプラッシュ画面を使用しない版であり、`JUCE_DISPLAY_SPLASH_SCREEN`は
-  指定しても無視される。表示義務のための追加実装は行わない。
-- Windows Direct2D の `Present1()` Message Thread blocking 対策として、JUCE Forum で
-  reuk が 2026-07-17 に提示した `direct2d.patch` を
-  `third_party/patches/juce/direct2d.patch` から FetchContent `PATCH_COMMAND`
-  で適用する。JUCE 8.0.12 Windows painting overlay は使わない。
-  上流の JUCE に同等修正が取り込まれたら local patch を削除し、二重適用しない。
+- AGPLv3での利用にJUCEのスプラッシュ画面の表示義務はない。
 - JUCEモジュールが同梱するzlib、pnglib、jpeglib、HarfBuzzなどの各依存は、
-  JUCEソース内の`LICENSE.md`および各ディレクトリのライセンス表示に従う。
+  JUCEソース内の`JUCE.spdx.json`および各ディレクトリのライセンス表示に従う。
+- 本製品は、JUCE 9で既定有効になったWebP、Opus、MP3のコーデックを無効にしてビルドする。
 
 ### VST3 SDK
 
@@ -34,7 +29,7 @@ MGS Tone Craft本体のライセンスはAGPL-3.0-onlyです。全文は`LICENSE
 
 ### ASIO SDK
 
-任意のASIO音声出力には、JUCE 8.0.15の`juce_audio_devices`に同梱される
+任意のASIO音声出力には、JUCE 9.0.6の`juce_audio_devices`に同梱される
 Steinberg ASIO SDK 2.3ヘッダーを使用する。外部SDKは追加取得しない。
 
 | 項目 | 値 |

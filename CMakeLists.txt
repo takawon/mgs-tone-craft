@@ -80,18 +80,6 @@ endif()
 message(STATUS "MGSTC document version: ${MGSTC_DOC_VERSION}")
 set(MGSTC_BINARY_VERSION "${MGSTC_DOC_VERSION}.0")
 set(MGSTC_PUBLISHER "Takawo.")
-# JUCE's rcfile command does not depend on its configure-time Info.txt.
-# Regenerate Windows metadata when the product version or publisher changes, without
-# rebuilding resources on every unchanged configure.
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mgstc-product-version.txt"
-    CONTENT "${MGSTC_BINARY_VERSION}\n${MGSTC_PUBLISHER}\n")
-function(mgstc_track_resource_version target)
-    if(WIN32)
-        get_target_property(_mgstc_generated ${target} JUCE_GENERATED_SOURCES_DIRECTORY)
-        add_custom_command(OUTPUT "${_mgstc_generated}/${target}_resources.rc"
-            APPEND DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/mgstc-product-version.txt")
-    endif()
-endfunction()
 
 # MAmidiMEmo chip_server speaks msgpack-RPC (rpclib). Pin a published
 # release; protocol is compatible with the copy bundled in MAmidiMEmo.
@@ -304,30 +292,14 @@ if(WIN32)
         FetchContent_Declare(
             JUCE
             GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-            GIT_TAG 91ad83ae34a81e0833b1a2b0866f54846370ae53
-            GIT_SHALLOW TRUE
+            GIT_TAG 654bdbc7a9db0dae90849b44abe91f339e9f0768
             GIT_PROGRESS TRUE
-            PATCH_COMMAND
-                "${CMAKE_COMMAND}"
-                "-DSOURCE_DIR=<SOURCE_DIR>"
-                "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/juce/direct2d.patch"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-juce-direct2d-patch.cmake"
         )
         FetchContent_MakeAvailable(JUCE)
-        # Re-run after populate so an already-fetched tree (overlay leftovers)
-        # is restored to 8.0.15 Windowing and then patched. The apply script
-        # checkouts the three native files first, so Standalone keeps 8.0.15
-        # logicalBounds / userBounds. Do not keep the overlay Displays rewrite.
-        execute_process(
-            COMMAND
-                "${CMAKE_COMMAND}"
-                "-DSOURCE_DIR=${juce_SOURCE_DIR}"
-                "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/juce/direct2d.patch"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-juce-direct2d-patch.cmake"
-            COMMAND_ERROR_IS_FATAL ANY
-        )
-        message(STATUS
-            "MGSTC: restored JUCE 8.0.15 Windows painting and applied direct2d.patch")
+        # Keep the codec set from JUCE 8.0.15 for MGSTC and its tests.
+        target_compile_definitions(juce_graphics INTERFACE JUCE_USE_WEBP=0)
+        target_compile_definitions(juce_audio_formats INTERFACE
+            JUCE_USE_OPUS=0 JUCE_USE_MP3AUDIOFORMAT=0)
 
         juce_add_gui_app(
             mgstc
@@ -336,7 +308,6 @@ if(WIN32)
             COMPANY_NAME "${MGSTC_PUBLISHER}"
             BUNDLE_ID "com.mgstonecraft.mgstc"
         )
-        mgstc_track_resource_version(mgstc)
         set_target_properties(
             mgstc
             PROPERTIES
@@ -530,7 +501,6 @@ if(WIN32)
             PLUGIN_CHANNEL_CONFIGURATIONS "{0, 2}"
         )
         mgstc_configure_vst3_target(mgstc_vst3 0)
-        mgstc_track_resource_version(mgstc_vst3)
 
         mgstc_vst3_diag_mode_id(_mgstc_vst3_diag_id "${MGSTC_VST3_DIAG_MODE}")
         if(_mgstc_vst3_diag_id GREATER 0)
@@ -556,7 +526,6 @@ if(WIN32)
             mgstc_configure_vst3_target(
                 mgstc_vst3_diag ${_mgstc_vst3_diag_id}
             )
-            mgstc_track_resource_version(mgstc_vst3_diag)
         endif()
     endif()
 endif()

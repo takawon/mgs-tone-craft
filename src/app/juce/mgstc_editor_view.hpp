@@ -183,9 +183,8 @@ inline void showDiscardConfirmation(
                     "現在の編集内容は保存されていません。\n")
                 + action
                 + juce::String::fromUTF8("を続けますか？"))
-            .withButton(
-                juce::String::fromUTF8("保存せず続行"))
-            .withButton(juce::String::fromUTF8("キャンセル"))
+            .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("保存せず続行"), 1}.withPreferredAction())
+            .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
             .withAssociatedComponent(parent),
         [continue_action = std::move(continue_action)](int result) {
             if (result == 1 && continue_action) {
@@ -5582,8 +5581,8 @@ private:
                     .withIconType(juce::MessageBoxIconType::QuestionIcon)
                     .withTitle(juce::String::fromUTF8("パッチスライドのループ調整"))
                     .withMessage(message)
-                    .withButton(juce::String::fromUTF8("この調整を承認"))
-                    .withButton(juce::String::fromUTF8("キャンセル"))
+                    .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("この調整を承認"), 1}.withPreferredAction())
+                    .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                     .withAssociatedComponent(dialog.getComponent()),
                     [safe, dialog, state, candidate, conflict, whole, one_second, commit](int result) {
                         state->confirmation_pending = false;
@@ -5770,8 +5769,8 @@ private:
             .withIconType(juce::MessageBoxIconType::WarningIcon)
             .withTitle(juce::String::fromUTF8("未保存の変更があります"))
             .withMessage(juce::String::fromUTF8("WAV変換結果を適用すると、現在編集中の複合音色はすべて置き換えられます。未保存の編集内容は失われます。"))
-            .withButton(juce::String::fromUTF8("続行"))
-            .withButton(juce::String::fromUTF8("キャンセル"))
+            .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("続行"), 1}.withPreferredAction())
+            .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
             .withAssociatedComponent(this),
             [open = std::move(open)](int result) { if (result == 1) open(); });
     }
@@ -5954,8 +5953,8 @@ private:
                     .withIconType(juce::MessageBoxIconType::WarningIcon)
                     .withTitle(juce::String::fromUTF8("編集中の音色が変更されました"))
                     .withMessage(juce::String::fromUTF8("変換開始後に複合音色が変更されています。現在の編集内容をWAV変換結果へ置き換えますか？"))
-                    .withButton(juce::String::fromUTF8("置き換える"))
-                    .withButton(juce::String::fromUTF8("キャンセル"))
+                    .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("置き換える"), 1}.withPreferredAction())
+                    .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                     .withAssociatedComponent(safe.getComponent()),
                     [apply = std::move(apply)](int result) { if (result == 1) apply(); });
             }, session_.pcmPreview(), session_.backgroundTasks());
@@ -6830,8 +6829,8 @@ private:
                 .withMessage(
                     juce::String::fromUTF8(
                         "選択した複合音色を削除しますか？"))
-                .withButton(juce::String::fromUTF8("削除"))
-                .withButton(juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("削除"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe, id](int result) {
                 if (safe == nullptr || result != 1) {
@@ -11482,10 +11481,8 @@ private:
                     + juce::String(static_cast<int>(revision))
                     + juce::String::fromUTF8("  更新後: r")
                     + juce::String(static_cast<int>(revision + 1)))
-                .withButton(
-                    juce::String::fromUTF8("更新して上書き"))
-                .withButton(
-                    juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("更新して上書き"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe](int result) {
                 if (safe != nullptr && result == 1) {
@@ -11645,8 +11642,8 @@ private:
                     + name
                     + juce::String::fromUTF8(
                         "」をライブラリから削除しますか？"))
-                .withButton(juce::String::fromUTF8("削除"))
-                .withButton(juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("削除"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe, id](int result) {
                 if (safe == nullptr || result != 1) {
@@ -14911,10 +14908,8 @@ private:
                     + juce::String(static_cast<int>(revision))
                     + juce::String::fromUTF8("  更新後: r")
                     + juce::String(static_cast<int>(revision + 1)))
-                .withButton(
-                    juce::String::fromUTF8("更新して上書き"))
-                .withButton(
-                    juce::String::fromUTF8("キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("更新して上書き"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe](int result) {
                 if (safe != nullptr && result == 1) {
@@ -15084,11 +15079,8 @@ private:
                     + entry_name
                     + juce::String::fromUTF8(
                         "」を削除しますか？"))
-                .withButton(
-                    juce::String::fromUTF8("削除"))
-                .withButton(
-                    juce::String::fromUTF8(
-                        "キャンセル"))
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("削除"), 1}.withPreferredAction())
+                .withButton(juce::MessageBoxButtonOptions{juce::String::fromUTF8("キャンセル"), 0}.withRole(juce::MessageBoxButtonRole::cancel))
                 .withAssociatedComponent(this),
             [safe, id](int result) {
                 if (safe == nullptr || result != 1) {
