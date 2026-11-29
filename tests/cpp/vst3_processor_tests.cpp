@@ -6964,7 +6964,9 @@ void testVst3CompositeScopeScaleUsesDeliveredPcm() {
                 require(waveform_region_changed,
                     "VST3 delivered PCM changes its rendered waveform under common scale");
                 EditorAccess::setMasterVolume(editor, 0);
-                EditorAccess::updateScopeDisplay(editor);
+                // A loaded display may skip up to three ticks before refreshing.
+                for (int tick = 0; tick < 4; ++tick)
+                    EditorAccess::updateScopeDisplay(editor);
                 const auto muted_image = EditorAccess::scopeTimelineSnapshot(editor);
                 bool master_changed_waveform = false;
                 for (int y = first_wave_y; y < common_image.getHeight() && !master_changed_waveform; ++y)
