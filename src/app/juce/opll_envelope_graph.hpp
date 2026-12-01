@@ -157,6 +157,7 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override {
         if (!e.mods.isLeftButtonDown()) return;
+        if (drag_.active()) return;
         updateHover(e.position);
         if (!hover_) return;
         if (isShowing()) grabKeyboardFocus();

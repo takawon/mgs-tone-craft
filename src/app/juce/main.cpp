@@ -1786,7 +1786,7 @@ public:
         EditorCloseCallback close_editor,
         EditorActivateCallback activate_editor)
         : DocumentWindow(
-            mgstc::app::editorWindowTitle(name, editor == "main"),
+            mgstc::app::editorWindowTitle(name),
             juce::Desktop::getInstance()
                 .getDefaultLookAndFeel()
                 .findColour(

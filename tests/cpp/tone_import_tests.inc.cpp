@@ -1092,6 +1092,49 @@ void testToneImportUnusedEnvelopeAsPsg() {
     REQUIRE_EQ(
         rate_timbre->layers.front().volume_envelope.kind,
         mgstc::engine::EnvelopeKind::Rate);
+
+    // MGSC accepts empty @r fields; each empty field takes its default
+    // (Mode 1, Noise 0, every rate 0), so an omitted form must import
+    // identically to the explicit form.
+    const std::string rate_omitted = "@r0 = { ,, 0, 0, 255, 0, 0, 255 }\n";
+    const std::vector<std::uint8_t> rate_omitted_bytes(
+        rate_omitted.begin(), rate_omitted.end());
+    const auto rate_omitted_result =
+        mgstc::engine::importTones(rate_omitted_bytes, "mus");
+    REQUIRE_EQ(rate_omitted_result.valid(), true);
+    REQUIRE_EQ(
+        rate_omitted_result.candidates.size(), static_cast<std::size_t>(1));
+    const auto* rate_omitted_timbre
+        = std::get_if<mgstc::engine::CompositeTimbre>(
+            &rate_omitted_result.candidates.front().data);
+    REQUIRE_EQ(rate_omitted_timbre != nullptr, true);
+    REQUIRE_EQ(
+        rate_omitted_timbre->layers.front().volume_envelope.rate,
+        rate_timbre->layers.front().volume_envelope.rate);
+
+    // Omission is per-field: `{ ,,10,,32,,8, }` is `{ 1, 0, 10, 0, 32, 0, 8, 0 }`.
+    const std::string rate_mixed = "@r0 = { ,,10,,32,,8, }\n";
+    const std::vector<std::uint8_t> rate_mixed_bytes(
+        rate_mixed.begin(), rate_mixed.end());
+    const auto rate_mixed_result =
+        mgstc::engine::importTones(rate_mixed_bytes, "mus");
+    REQUIRE_EQ(rate_mixed_result.valid(), true);
+    REQUIRE_EQ(
+        rate_mixed_result.candidates.size(), static_cast<std::size_t>(1));
+    const auto* rate_mixed_timbre
+        = std::get_if<mgstc::engine::CompositeTimbre>(
+            &rate_mixed_result.candidates.front().data);
+    REQUIRE_EQ(rate_mixed_timbre != nullptr, true);
+    const auto& mixed_rate
+        = rate_mixed_timbre->layers.front().volume_envelope.rate;
+    REQUIRE_EQ(mixed_rate.tone_mode, static_cast<std::uint8_t>(1));
+    REQUIRE_EQ(mixed_rate.noise, static_cast<std::uint8_t>(0));
+    REQUIRE_EQ(mixed_rate.attack_level, static_cast<std::uint8_t>(10));
+    REQUIRE_EQ(mixed_rate.attack_rate, static_cast<std::uint8_t>(0));
+    REQUIRE_EQ(mixed_rate.decay_rate, static_cast<std::uint8_t>(32));
+    REQUIRE_EQ(mixed_rate.sustain_level, static_cast<std::uint8_t>(0));
+    REQUIRE_EQ(mixed_rate.sustain_rate, static_cast<std::uint8_t>(8));
+    REQUIRE_EQ(mixed_rate.release_rate, static_cast<std::uint8_t>(0));
 }
 
 std::vector<std::uint8_t> makeLooptestMgsBytes() {

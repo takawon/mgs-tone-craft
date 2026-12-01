@@ -249,6 +249,12 @@ inline constexpr std::uint8_t kMgscSequenceNoiseDefault = 0;
         return ",,";
     }
     const auto mixer = sequenceEnvelopeMixer(rate);
+    // MGSC treats an omitted header as Mode=1 / Noise=0 (byte-identical in
+    // the compiled data), so the defaults are written as the omission form.
+    if (mixer.tone_mode == kMgscSequenceToneModeDefault
+        && mixer.noise == kMgscSequenceNoiseDefault) {
+        return ",,";
+    }
     return std::to_string(static_cast<unsigned>(mixer.tone_mode)) + ","
         + std::to_string(static_cast<unsigned>(mixer.noise)) + ",";
 }

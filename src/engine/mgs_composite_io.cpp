@@ -519,6 +519,44 @@ bool parseRate(
     const Definition& definition,
     RateEnvelope& rate) {
     std::string body = definition.body;
+    {
+        // MGSC also accepts empty @r fields; each empty field takes its
+        // default (Mode 1, Noise 0, every rate 0), exactly as if the
+        // default had been written. Materialise the defaults so the
+        // strict reader below sees all eight numbers.
+        std::vector<std::string_view> fields;
+        std::size_t begin = 0;
+        for (std::size_t index = 0; index <= body.size(); ++index) {
+            if (index == body.size() || body[index] == ',') {
+                fields.push_back(
+                    std::string_view(body).substr(begin, index - begin));
+                begin = index + 1;
+            }
+        }
+        if (fields.size() == 8) {
+            bool materialised = false;
+            std::string joined;
+            for (std::size_t index = 0; index < fields.size(); ++index) {
+                auto field = fields[index];
+                const auto first = field.find_first_not_of(" \t\r\n");
+                const auto last = field.find_last_not_of(" \t\r\n");
+                field = first == std::string_view::npos
+                    ? std::string_view{}
+                    : field.substr(first, last - first + 1);
+                if (field.empty()) {
+                    field = index == 0 ? "1" : "0";
+                    materialised = true;
+                }
+                if (index != 0) {
+                    joined += ',';
+                }
+                joined += field;
+            }
+            if (materialised) {
+                body = joined;
+            }
+        }
+    }
     std::replace(body.begin(), body.end(), ',', ' ');
     std::istringstream stream(body);
     std::array<int, 8> values{};

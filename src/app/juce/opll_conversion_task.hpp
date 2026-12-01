@@ -5,6 +5,7 @@
 #include "mgstc/engine/composite_wav_analysis.hpp"
 #include "mgstc/engine/wave_import.hpp"
 
+#include <exception>
 #include <mutex>
 #include <thread>
 
@@ -121,8 +122,10 @@ private:
                 update_.completion = result.completion;
                 update_.error = std::move(result.error);
             }
+        } catch (const std::exception& error) {
+            finish(engine::OpllContinuousCompletion::Failed, error.what());
         } catch (...) {
-            finish(engine::OpllContinuousCompletion::Failed, {});
+            finish(engine::OpllContinuousCompletion::Failed, "unknown error");
         }
     }
 

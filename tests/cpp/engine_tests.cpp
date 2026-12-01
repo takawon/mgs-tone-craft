@@ -6709,7 +6709,7 @@ void testSingleCountAutomaticVolumeIsImmediate() {
                 layer.volume_envelope.events.back().precise = precise;
                 const auto formatted = formatMgsCompositeEnvelope(layer, 0);
                 REQUIRE_EQ(formatted.valid(), true);
-                const auto expected_body = std::string(source == TimbreSource::Psg ? "1,0," : ",,")
+                const auto expected_body = std::string(",,")
                     + (rising ? "0.f" : "f.0");
                 if (formatted.body != expected_body) {
                     std::cerr << "span1 source=" << static_cast<int>(source)

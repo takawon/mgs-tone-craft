@@ -5,6 +5,7 @@
 #include "ui_layout.hpp"
 #include "ui_chrome_constants.hpp"
 #include "ui_paint.hpp"
+#include "ui_window_title.hpp"
 
 namespace mgstc::app {
 namespace LauncherLayout {
@@ -110,7 +111,7 @@ private:
 class LauncherWindow final : public juce::DocumentWindow {
 public:
     LauncherWindow(EditorSession& session, std::function<void(const juce::String&)> open, std::function<void()> close)
-      : DocumentWindow("MGS Tone Craft", juce::Colour(0xff20262e), closeButton), close_(std::move(close)) {
+      : DocumentWindow(juce::String("MGS Tone Craft - Ver. ") + versionLabel(), juce::Colour(0xff20262e), closeButton), close_(std::move(close)) {
         setUsingNativeTitleBar(true);
         setContentOwned(new LauncherContent(std::move(open), [this, &session] {
             static_cast<void>(showAppSettings(session, *this));

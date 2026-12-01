@@ -38,7 +38,6 @@ public:
     struct State {
         bool confirming{true};
         bool running{};
-        bool busy{};
         double elapsed_seconds{};
         double time_limit_seconds{300.0};
         juce::String status;
@@ -356,7 +355,7 @@ private:
                  static_cast<juce::Component*>(&history_), static_cast<juce::Component*>(&history_heading_),
                  static_cast<juce::Component*>(&details_scroll_)})
                 control->setVisible(!state_.confirming);
-            const bool interactive = !state_.confirming && !state_.busy;
+            const bool interactive = !state_.confirming;
             original_.setEnabled(interactive && state_.original_available);
             candidate_play_.setEnabled(interactive && state_.candidate_available);
             stop_.setEnabled(!state_.confirming && state_.can_stop_audition);
@@ -367,8 +366,8 @@ private:
             apply_.setEnabled(interactive && state_.can_apply);
             history_.setEnabled(interactive);
             start_.setVisible(state_.confirming);
-            start_.setEnabled(state_.confirming && !state_.busy);
-            cancel_.setEnabled(!state_.busy);
+            start_.setEnabled(state_.confirming);
+            cancel_.setEnabled(true);
             cancel_.setButtonText(juce::String::fromUTF8(
                 !state_.confirming && !state_.running ? "閉じる" : "キャンセル"));
             details_.setDetails(state_.details);
@@ -451,7 +450,7 @@ private:
         }
 
         bool keyPressed(const juce::KeyPress& key) override {
-            if (key.getKeyCode() != juce::KeyPress::escapeKey || state_.busy)
+            if (key.getKeyCode() != juce::KeyPress::escapeKey)
                 return false;
             invoke(callbacks_.cancel);
             return true;
@@ -527,7 +526,7 @@ private:
         void handleAsyncUpdate() override { accessible_selection_.reset(); }
 
         void chooseRow(int row) {
-            if (updating_selection_ || state_.busy || state_.confirming
+            if (updating_selection_ || state_.confirming
                 || row < 0 || row >= getNumRows()) return;
             const auto callback = callbacks_.select_candidate;
             if (callback) callback(static_cast<std::size_t>(row));

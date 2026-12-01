@@ -12,6 +12,7 @@
 #include "ui_fonts.hpp"
 #include "ui_layout.hpp"
 #include "ui_scale.hpp"
+#include "ui_window_title.hpp"
 
 class AboutPanel final : public juce::Component {
 public:
@@ -39,7 +40,7 @@ public:
             juce::String::fromUTF8(
                 "MGSDRV向け総合音色エディタ\n"
                 "Version ")
-                + juce::String(MGSTC_DOC_VERSION),
+                + mgstc::app::versionLabel(),
             juce::dontSendNotification);
         detail_.setJustificationType(juce::Justification::centred);
         detail_.setColour(

@@ -3868,7 +3868,7 @@ public:
 
         title_.setText(
             editorWindowTitle(juce::String::fromUTF8(
-                "MGS Tone Craft - 総合音色エディタ"), true),
+                "MGS Tone Craft - 総合音色エディタ")),
             juce::dontSendNotification);
         title_.setFont(UiFonts::title());
         addAndMakeVisible(title_);
@@ -13411,7 +13411,6 @@ public:
                 ? juce::String::fromUTF8("準備完了")
                 : juce::String::fromUTF8(
                     "音声出力を開始できませんでした"));
-        static_cast<void>(consumePendingOpllConversion());
     }
 
     ~OpllEditorComponent() override {
@@ -13448,9 +13447,7 @@ public:
             selected_library_id_.reset();
         }
         updateTagButtons();
-        // pending取込が試聴を始めた直後に configureEngine(false) すると
-        // hardResetで音が消えるため、取込成功時は再構成しない。
-        if (consumePendingOpllConversion() || !engine_ready_) {
+        if (!engine_ready_) {
             return;
         }
         if (!needsSharedEngineReconfigure()) {
@@ -14101,6 +14098,13 @@ private:
                     "OPLL音色定義を読み取れませんでした"));
             return;
         }
+        if (parsed->number < 15) {
+            showError(
+                juce::String::fromUTF8("ファイル読込"),
+                juce::String::fromUTF8(
+                    "一時出力番号は15～31の定義だけ読み込めます"));
+            return;
+        }
         output_number_.setText(
             juce::String(static_cast<int>(parsed->number)),
             false);
@@ -14242,27 +14246,6 @@ private:
         open_editor_("scc", std::nullopt);
         updateStatus(juce::String::fromUTF8(
             "SCC近似波形を生成し、SCCエディタへ送りました"));
-    }
-
-    [[nodiscard]] bool consumePendingOpllConversion() {
-        const auto file = pendingConversionFile("opll");
-        if (!file.existsAsFile()) {
-            return false;
-        }
-        const auto text = utf8Text(file.loadFileAsString());
-        const auto parsed =
-            mgstc::engine::parseMgsOpllDefinition(text);
-        if (!parsed) {
-            static_cast<void>(file.deleteFile());
-            updateStatus(juce::String::fromUTF8(
-                "受信したOPLL近似音色を読み込めませんでした"));
-            return false;
-        }
-        static_cast<void>(file.deleteFile());
-        commitPatch(parsed->patch);
-        updateStatus(juce::String::fromUTF8(
-            "SCCから近似変換したOPLL音色を読み込みました"));
-        return true;
     }
 
     bool importWaveBytes(std::vector<std::uint8_t> bytes, const juce::String& source_name) {

@@ -6697,12 +6697,9 @@ void testCommittedTimelineEditSupersedesPickerPreview() {
         [](const juce::String&, std::optional<std::uint64_t>) {},
         [] {}, [](std::uint8_t) {}, [](juce::Component*) {}, [] {}, sound);
     const auto title = EditorAccess::title(editor);
-    require(title.contains(MGSTC_DOC_VERSION), "composite header shows the compiled version");
-#if JUCE_DEBUG
-    require(title.endsWith(" (Debug Build)"), "Debug title identifies its build");
-#else
-    require(!title.contains("Debug Build"), "Release title has no Debug suffix");
-#endif
+    require(title.startsWith("MGS Tone Craft"), "composite header shows the editor name");
+    require(!title.contains(MGSTC_DOC_VERSION), "composite header has no version");
+    require(!title.contains("Debug Build"), "composite header has no Debug suffix");
     const bool old_immediate = EditorAccess::immediate(editor);
     EditorAccess::immediate(editor, true);
     processEmpty(processor, 512);

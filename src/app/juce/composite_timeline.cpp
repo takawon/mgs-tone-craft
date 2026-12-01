@@ -14264,12 +14264,18 @@ private:
         auto& events =
             timbre_.layers[static_cast<std::size_t>(selected_layer_)]
                 .timbre_automation;
+        const bool after_loop = newCommandAfterLoopStart(count);
+        std::erase_if(events, [count, reg, after_loop](const auto& event) {
+            return event.kind == mgstc::engine::EnvelopeEventKind::RegisterWrite
+                && event.count == count && event.value == reg
+                && event.after_loop_start == after_loop;
+        });
         mgstc::engine::EnvelopeEvent event;
         event.kind = mgstc::engine::EnvelopeEventKind::RegisterWrite;
         event.count = count;
         event.value = reg;
         event.secondary = data;
-        event.after_loop_start = newCommandAfterLoopStart(count);
+        event.after_loop_start = after_loop;
         events.push_back(event);
         std::stable_sort(
             events.begin(), events.end(),
@@ -14813,7 +14819,6 @@ private:
         cache.ticks = ticks;
         cache.fingerprint = fingerprint;
         cache.samples = mgstc::engine::sampleCompositeVolumeLane(layer, ticks);
-        cache.author_samples = authorVolumeSamples(layer, ticks);
         return cache.samples;
     }
 
@@ -15200,7 +15205,6 @@ private:
         int ticks{-1};
         std::uint64_t fingerprint{};
         std::vector<std::uint8_t> samples;
-        std::vector<std::uint8_t> author_samples;
     };
     mutable std::vector<RateTraceCache> rate_trace_cache_;
     mutable std::vector<VolumeSampleCache> volume_sample_cache_;

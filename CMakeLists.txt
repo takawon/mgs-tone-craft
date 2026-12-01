@@ -79,6 +79,22 @@ elseif(EXISTS "${MGSTC_VERSION_FILE}")
 endif()
 message(STATUS "MGSTC document version: ${MGSTC_DOC_VERSION}")
 set(MGSTC_BINARY_VERSION "${MGSTC_DOC_VERSION}.0")
+
+# Build identifier shown with the version on the launcher title bar and in
+# About: the short commit SHA of the source tree. Empty when git is
+# unavailable (e.g. an exported tree); the displays then omit the SHA part.
+set(MGSTC_COMMIT_SHA "")
+find_package(Git QUIET)
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE MGSTC_COMMIT_SHA
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+endif()
+message(STATUS "MGSTC commit SHA: ${MGSTC_COMMIT_SHA}")
 set(MGSTC_PUBLISHER "Takawo.")
 
 # MAmidiMEmo chip_server speaks msgpack-RPC (rpclib). Pin a published
@@ -381,6 +397,7 @@ if(WIN32)
                 JUCE_ASIO=1
                 JUCE_MODAL_LOOPS_PERMITTED=1
                 MGSTC_DOC_VERSION="${MGSTC_DOC_VERSION}"
+                MGSTC_COMMIT_SHA="${MGSTC_COMMIT_SHA}"
         )
         if(MSVC)
             target_compile_options(
@@ -471,6 +488,7 @@ if(WIN32)
                     JUCE_MODAL_LOOPS_PERMITTED=1
                 PRIVATE
                     MGSTC_DOC_VERSION="${MGSTC_DOC_VERSION}"
+                    MGSTC_COMMIT_SHA="${MGSTC_COMMIT_SHA}"
                     MGSTC_VST3_DIAG_MODE=${diag_mode_id}
             )
             if(MSVC)
