@@ -3951,7 +3951,7 @@ public:
         composite_library_title_.setFont(UiFonts::heading());
         addAndMakeVisible(composite_library_title_);
         name_.setText(
-            juce::String::fromUTF8(timbre_.name.c_str()), false);
+            authorTextFromUtf8(timbre_.name), false);
         name_.onTextChange = [this] {
             timbre_.name = name_.getText().toStdString();
         };
@@ -5910,6 +5910,7 @@ private:
         stopAudition();
         recordHistory();
         timbre_ = converted;
+        if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         selected_composite_id_.reset();
         composite_select_.setSelectedId(0, juce::dontSendNotification);
         composite_program_stale_ = true;
@@ -6004,7 +6005,7 @@ private:
         timbre_ = history_[history_cursor_];
         composite_program_stale_ = true;
         name_.setText(
-            juce::String::fromUTF8(timbre_.name.c_str()), false);
+            authorTextFromUtf8(timbre_.name), false);
         favorite_.setToggleState(
             timbre_.favorite, juce::dontSendNotification);
         refreshTimbreSelectors();
@@ -6065,6 +6066,7 @@ private:
         mgstc::engine::CompositeTimbre loaded,
         const juce::String& status) {
         timbre_ = std::move(loaded);
+        if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         selected_composite_id_.reset();
         composite_preview_.reset();
         composite_ab_.setEnabled(false);
@@ -6485,6 +6487,7 @@ private:
         composite_select_.setSelectedId(
             0, juce::dontSendNotification);
         timbre_ = std::move(timbre);
+        if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         composite_program_stale_ = true;
         syncControlsFromModel();
         syncTimelineTimbre(true);
@@ -6626,6 +6629,7 @@ private:
         stopAudition();
         selected_composite_id_ = id;
         timbre_ = entry->timbre;
+        if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         composite_program_stale_ = true;
         static_cast<void>(
             composite_library_.touch(id, unixTimeNow()));
@@ -6683,7 +6687,7 @@ private:
             timbre_.name =
                 composite_library_.uniqueName(timbre_.name);
             name_.setText(
-                juce::String::fromUTF8(timbre_.name.c_str()),
+                authorTextFromUtf8(timbre_.name),
                 false);
             selected_composite_id_ = composite_library_.add(
                 timbre_, unixTimeNow());
@@ -7347,7 +7351,7 @@ private:
     void syncControlsFromModel() {
         syncing_ = true;
         name_.setText(
-            juce::String::fromUTF8(timbre_.name.c_str()), false);
+            authorTextFromUtf8(timbre_.name), false);
         updateTagButtons();
         favorite_.setToggleState(
             timbre_.favorite, juce::dontSendNotification);
@@ -7663,6 +7667,16 @@ private:
         request.library = &timbre_library_;
         request.reserve_restore_slot = wave_conversion_preview_.has_value() || library_preview;
         const auto result = session_.audition().submitComposite(request);
+        if (result.accepted_layer_ids) {
+            timbre_.editor_layer_ids = *result.accepted_layer_ids;
+            timbre_.editor_empty_program = result.accepted_empty_program;
+            timeline_.setLayerEditIds(*result.accepted_layer_ids);
+            if (history_cursor_ < history_.size()
+                && sameCompositeAuthoring(history_[history_cursor_], timbre_)) {
+                history_[history_cursor_].editor_layer_ids = *result.accepted_layer_ids;
+                history_[history_cursor_].editor_empty_program = result.accepted_empty_program;
+            }
+        }
         wave_submission_deferred_ = wave_conversion_preview_.has_value() && result.deferred;
         if (result.deferred) {
             engine_ready_ = false;

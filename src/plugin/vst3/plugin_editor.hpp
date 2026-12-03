@@ -22,7 +22,7 @@ class SpectrogramWindow;
 
 namespace mgstc::plugin {
 
-class MgstcAudioProcessorEditor final : public juce::AudioProcessorEditor {
+class MgstcAudioProcessorEditor final : public juce::AudioProcessorEditor, private juce::Timer {
 public:
     explicit MgstcAudioProcessorEditor(MgstcAudioProcessor& processor);
     ~MgstcAudioProcessorEditor() override;
@@ -34,6 +34,11 @@ public:
     [[nodiscard]] mgstc::engine::CompositeTimbre copyWorkingComposite() const;
 
 private:
+    void visibilityChanged() override;
+    void parentHierarchyChanged() override;
+    void scheduleStateNotice();
+    void showPendingStateNotice();
+    void timerCallback() override;
     void openSatellite(
         const juce::String& kind,
         std::optional<std::uint64_t> library_id);
@@ -67,6 +72,12 @@ private:
     std::uint8_t spectrogram_input_target_{};
     bool notifying_libraries_{};
     bool applying_host_bounds_{};
+    bool state_notice_scheduled_{};
+    bool state_notice_showing_{};
+    bool editor_closing_{};
+    std::uint64_t state_notice_presentation_{};
+    std::uint64_t dismissed_notice_{};
+    juce::ScopedMessageBox state_notice_dialog_;
     mgstc::app::LibraryFileFingerprint library_fingerprint_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MgstcAudioProcessorEditor)

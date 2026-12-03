@@ -1345,6 +1345,12 @@ struct MgstcAudioProcessorTestAccess {
         return processor.opll_silence_due_[track];
     }
 
+    static void setBankStateMasterForSaveTest(MgstcAudioProcessor& processor, std::uint32_t percent) {
+        std::lock_guard lock(processor.state_mu_);
+        processor.bank_state_->master_volume_percent = percent;
+        processor.master_target_.store(percent, std::memory_order_release);
+    }
+
     static std::uint64_t stateCompileCount(
         const MgstcAudioProcessor& processor) {
         return processor.state_compile_count_.load(std::memory_order_relaxed);
@@ -4178,6 +4184,109 @@ mgstc::plugin::PluginStateDocument documentFrom(
     return document;
 }
 
+void testPluginBankStateWire() {
+    using namespace mgstc::plugin;
+    using namespace mgstc::engine;
+    // Independently specified empty sparse Bank header (schema 3, 60 bytes).
+    const std::vector<std::uint8_t> empty{
+        'M', 'G', 'S', 'T', 'C', 'P', 'S', '1', 3, 0, 0, 0, 60, 0, 0, 0,
+        0, 0, 0, 0, 50, 0, 0, 0, 127, 3, 16, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    PluginBankStateDocument empty_bank;
+    empty_bank.bank.playing = 127;
+    empty_bank.bank.editing = 3;
+    empty_bank.master_volume_percent = 50;
+    require(serializePluginState(empty_bank) == empty, "exact empty bank header");
+    const auto from_empty = parsePluginBankState(empty.data(), empty.size());
+    require(from_empty.status == PluginStateStatus::Ok
+        && from_empty.document.bank.playing == 127
+        && from_empty.document.bank.editing == 3
+        && !from_empty.document.bank.entries[127], "empty selectors do not fall back");
+
+    auto sparse = empty_bank;
+    sparse.bank.entries[0] = BankProgram::fromSound(CompositeTimbre{});
+    sparse.bank.entries[127] = BankProgram::fromSound(compositeTimbre(), 33);
+    sparse.bank.editing = 127;
+    auto& program = *sparse.bank.entries[127];
+    program.display_name = "Program";
+    program.layer_id_high_water = 100;
+    program.automation[9] = {AutomationSlotKind::Tombstone, 99};
+    sparse.selected_layer_hint = program.layer_ids[1];
+    sparse.editor_tab_hint = 2;
+    const auto encoded = serializePluginState(sparse);
+    require(encoded.size() > empty.size(), "sparse bank produced entries");
+    const auto restored = parsePluginBankState(encoded.data(), encoded.size());
+    require(restored.status == PluginStateStatus::Ok, "sparse bank parses");
+    require(restored.document.bank.entries[0]
+        && restored.document.bank.entries[0]->sound.layers.empty()
+        && !restored.document.bank.entries[3], "occupied zero-layer entry is distinct");
+    const auto& copy = *restored.document.bank.entries[127];
+    require(copy.display_name == "Program" && copy.sound.name == program.sound.name
+        && copy.sound.memo == program.sound.memo && copy.sound.tags == program.sound.tags
+        && copy.sound.favorite && copy.provenance_library_id == 33
+        && soundBytes(copy.sound) == soundBytes(program.sound), "bank retains metadata and sound");
+    require(copy.layer_ids == program.layer_ids && copy.layer_id_high_water == 100
+        && copy.automation[9].kind == AutomationSlotKind::Tombstone
+        && copy.automation[9].layer == 99, "bank retains live IDs, tombstone and high water");
+    require(restored.document.selected_layer_hint == sparse.selected_layer_hint
+        && restored.document.editor_tab_hint == 2
+        && serializePluginState(restored.document) == encoded, "canonical v3 reserialization");
+
+    auto malformed = empty;
+    malformed[31] = 1;
+    require(parsePluginBankState(malformed.data(), malformed.size()).status
+        == PluginStateStatus::InvalidContent, "reserved header byte rejected");
+    malformed = empty;
+    malformed[30] = 2;
+    require(parsePluginBankState(malformed.data(), malformed.size()).status
+        == PluginStateStatus::UnsupportedVersion, "unknown sparse encoding rejected");
+    malformed = empty;
+    malformed[32] = 1;
+    require(parsePluginBankState(malformed.data(), malformed.size()).status
+        == PluginStateStatus::InvalidContent, "bitmap and count mismatch rejected");
+    malformed = empty;
+    malformed[48] = 1;
+    require(parsePluginBankState(malformed.data(), malformed.size()).status
+        == PluginStateStatus::InvalidContent, "absent hint with nonzero ID rejected");
+
+    program.display_name.assign(1024, 'x');
+    require(!serializePluginState(sparse).empty(), "1024-byte program name");
+    program.display_name.push_back('x');
+    require(serializePluginState(sparse).empty(), "1025-byte program name rejected");
+    program.display_name = "Program";
+    program.automation[9] = {AutomationSlotKind::Tombstone, program.layer_ids[0]};
+    require(serializePluginState(sparse).empty(), "live ID invalid in tombstone");
+
+    auto legacy = documentFrom(compositeTimbre(), 22, {true, 1, 2});
+    legacy.master_volume_percent = 65;
+    legacy.sound.name = std::string("a\0b", 3);
+    legacy.sound.tags = {std::string(1, static_cast<char>(0xff))};
+    const auto old = serializePluginState(legacy);
+    const auto migrated = parsePluginBankState(old.data(), old.size());
+    require(migrated.status == PluginStateStatus::Ok && migrated.document.bank.entries[0]
+        && !migrated.document.bank.entries[127] && migrated.document.master_volume_percent == 65
+        && migrated.document.selected_layer_hint == 2, "schema2 migrates to P001");
+    const auto v3 = serializePluginState(migrated.document);
+    const auto reread = parsePluginBankState(v3.data(), v3.size());
+    require(reread.status == PluginStateStatus::Ok
+        && reread.document.bank.entries[0]->legacy_metadata
+        && reread.document.bank.entries[0]->sound.name == legacy.sound.name,
+        "old metadata bytes survive migration and next save");
+    auto processor = std::make_unique<MgstcAudioProcessor>();
+    processor->setStateInformation(old.data(), static_cast<int>(old.size()));
+    const auto before_open = stateBytes(*processor);
+    const auto placeholder = juce::String::fromUTF8("\xef\xbf\xbd");
+    require(authorTextFromUtf8(legacy.sound.name) == placeholder
+        && tagSelectionSummary(legacy.sound.tags, {}) == placeholder,
+        "legacy invalid name and tag have a safe display");
+    const std::unique_ptr<juce::AudioProcessorEditor> editor(processor->createEditor());
+    require(editor && sameBlock(before_open, stateBytes(*processor))
+        && processor->copyPluginState().sound.tags == legacy.sound.tags,
+        "opening the editor does not replace the original metadata");
+}
+
 void requireSoundRoundTrip(const mgstc::plugin::PluginStateDocument& document) {
     const auto bytes = mgstc::plugin::serializePluginState(document);
     require(!bytes.empty(), "plugin state serializes");
@@ -4272,7 +4381,9 @@ void testPluginConflictedStatePreservesAuthoringAndSilencesProgram() {
     require(mgsCompositeHasOnlyCommandConflicts(legacy.sound), "fixture has only the acknowledged duplicate restriction");
     const auto encoded = mgstc::plugin::serializePluginState(legacy);
     require(!encoded.empty(), "legacy raw State remains serializable despite restricted output");
-    const juce::MemoryBlock expected(encoded.data(), encoded.size());
+    const auto expected_v3 = mgstc::plugin::serializePluginState(
+        mgstc::plugin::migratePluginStateDocument(legacy));
+    const juce::MemoryBlock expected(expected_v3.data(), expected_v3.size());
 
     auto unresolved = legacy;
     auto missing_wave = sccOnlyTimbre().layers.front();
@@ -4489,7 +4600,9 @@ void testPluginLegacyImportedTimingPreservesAuthoring() {
         "legacy zero marker is a recoverable authoring issue, not a playable ramp");
     const auto encoded = mgstc::plugin::serializePluginState(legacy);
     require(!encoded.empty(), "raw legacy import authoring remains serializable");
-    const juce::MemoryBlock expected(encoded.data(), encoded.size());
+    const auto expected_v3 = mgstc::plugin::serializePluginState(
+        mgstc::plugin::migratePluginStateDocument(legacy));
+    const juce::MemoryBlock expected(expected_v3.data(), expected_v3.size());
     auto processor = std::make_unique<MgstcAudioProcessor>();
     processor->prepareToPlay(44100, 128);
     processor->setStateInformation(encoded.data(), static_cast<int>(encoded.size()));
@@ -4953,6 +5066,15 @@ void testSccMorphPluginStateCompatibility() {
         if (version <= 2) expected_legacy_sound.scc_morph_algorithm_version = 1;
         require(soundBytes(parsed.document.sound) == soundBytes(expected_legacy_sound),
                 "legacy plugin payload defaults preserve sound");
+        const auto upgraded = mgstc::plugin::parsePluginBankState(blob.data(), blob.size());
+        require(upgraded.status == mgstc::plugin::PluginStateStatus::Ok,
+                "legacy payload migrates to a Bank");
+        const auto upgraded_bytes = mgstc::plugin::serializePluginState(upgraded.document);
+        const auto replayed = mgstc::plugin::parsePluginBankState(upgraded_bytes.data(), upgraded_bytes.size());
+        require(replayed.status == mgstc::plugin::PluginStateStatus::Ok
+            && replayed.document.bank.entries[0]
+            && soundBytes(replayed.document.bank.entries[0]->sound) == soundBytes(expected_legacy_sound),
+            "v3 save and reload preserves the migrated author data");
     }
     auto arrival = *layer.base_timbre;
     arrival.library_id = allocateCompositeOwnedTimbreId(document.sound);
@@ -5054,6 +5176,367 @@ std::vector<std::uint8_t> asLegacyV1(std::vector<std::uint8_t> v2) {
     return v2;
 }
 
+void testHostBankStateKeepsPlayingAndEditingIndependent() {
+    using namespace mgstc::plugin;
+    using namespace mgstc::engine;
+    auto state = std::make_unique<PluginBankStateDocument>();
+    state->bank.playing = 127;
+    state->bank.editing = 3;
+    state->master_volume_percent = 71;
+    auto edited = psgOnlyTimbre();
+    edited.name = "Editing slot only";
+    state->bank.entries[3] = BankProgram::fromSound(edited, 15);
+
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    host->prepareToPlay(48000, 512);
+    auto bytes = serializePluginState(*state);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    const auto after_empty = stateBytes(*host);
+    require(sameBlock(juce::MemoryBlock(bytes.data(), bytes.size()), after_empty),
+        "host writes the sparse v3 Bank including empty playing selection");
+    require(host->copyPluginState().sound.name == edited.name
+        && host->editorMasterVolumePercent() == 71, "editor and instance master restored");
+    require(peakOf(captureHostNotePcm(*host, 4096)) == 0,
+        "empty playing slot is silent, with no fallback to an occupied slot");
+
+    state->bank.entries[127] = BankProgram::fromSound(psgOnlyTimbre());
+    bytes = serializePluginState(*state);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    require(peakOf(captureHostNotePcm(*host, 4096)) > 0.001 && host->copyPluginState().sound.name == edited.name,
+        "occupied playing slot sounds independently of the editing slot");
+    const auto compile_count = Access::stateCompileCount(*host);
+    edited.name = "Updated editing slot";
+    std::uint8_t capacity{};
+    require(host->replaceEditorComposite(edited, true, capacity), "edit the non-playing slot");
+    require(Access::stateCompileCount(*host) == compile_count, "non-playing edit did not compile audio");
+    const auto after_edit = stateBytes(*host);
+    const auto parsed = parsePluginBankState(after_edit.getData(), after_edit.getSize());
+    require(parsed.status == PluginStateStatus::Ok && parsed.document.bank.playing == 127
+        && parsed.document.bank.editing == 3 && parsed.document.bank.entries[3]->sound.name == edited.name
+        && soundBytes(parsed.document.bank.entries[127]->sound) == soundBytes(state->bank.entries[127]->sound),
+        "author edit updates only its bank entry");
+    bytes[32] ^= 1;
+    requireRejected(*host, bytes);
+    require(sameBlock(after_edit, stateBytes(*host)), "invalid bank keeps all entries and selections");
+
+    auto needs_repair = psgOnlyTimbre();
+    auto& broken_layer = needs_repair.layers.front();
+    broken_layer.volume_envelope.kind = EnvelopeKind::Sequence;
+    broken_layer.volume_envelope.events = {{.kind = EnvelopeEventKind::Volume, .value = 15, .count = 0}};
+    broken_layer.envelope_timeline = {.length_counts = 32};
+    broken_layer.timbre_automation = {
+        {.kind = EnvelopeEventKind::Noise, .value = 2, .count = 0},
+        {.kind = EnvelopeEventKind::Noise, .value = 3, .count = 0},
+    };
+    require(mgsCompositeHasOnlyCommandConflicts(needs_repair), "independent repair fixture");
+    state->bank.entries[3] = BankProgram::fromSound(needs_repair);
+    bytes = serializePluginState(*state);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    require(!host->editorProgramReady(), "editing reports the conflict at its address");
+    require(peakOf(captureHostNotePcm(*host, 4096)) > 0.001,
+        "repair at edit address preserves valid playing address PCM");
+
+    state->bank.entries[3] = BankProgram::fromSound(edited);
+    state->bank.entries[127] = BankProgram::fromSound(needs_repair);
+    bytes = serializePluginState(*state);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    mgstc::app::EditorSnapshot warning;
+    host->editorPopulateOutputSnapshot(warning);
+    require(host->editorProgramReady() && warning.output_status.find("128") != std::string::npos,
+        "playing address repair is diagnosed without blocking valid editing");
+    require(peakOf(captureHostNotePcm(*host, 4096)) == 0,
+        "playing address and previous PCM are silent until repair");
+}
+
+void testBankRestoreRecoversMissingSnapshotsByProgram() {
+    using namespace mgstc::engine;
+    using namespace mgstc::plugin;
+    using Notice = MgstcAudioProcessor::StateNoticeKind;
+    auto source = std::make_unique<PluginBankStateDocument>();
+    source->bank.playing = 0;
+    source->bank.editing = 42;
+    source->master_volume_percent = 68;
+    source->bank.entries[0] = BankProgram::fromSound(psgOnlyTimbre());
+
+    CompositeTimbre missing;
+    CompositeLayer layer;
+    layer.source = TimbreSource::Scc;
+    layer.volume_envelope.kind = EnvelopeKind::Sequence;
+    layer.volume_envelope.events = {{.kind = EnvelopeEventKind::Volume, .value = 15, .count = 0}};
+    layer.envelope_timeline = {.length_counts = 32};
+    layer.timbre_automation = {{.kind = EnvelopeEventKind::Timbre,
+        .count = 1, .target_library_id = 9999, .timbre_pick = TimbrePick::Library}};
+    missing.layers.push_back(layer);
+    source->bank.entries[42] = BankProgram::fromSound(missing);
+    source->bank.entries[127] = BankProgram::fromSound(missing);
+    source->selected_layer_hint = 1;
+    source->editor_tab_hint = 2;
+
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    host->prepareToPlay(48000, 512);
+    const auto send = [&] {
+        const auto bytes = serializePluginState(*source);
+        require(!bytes.empty(), "test State has a readable wire representation");
+        host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    };
+    send();
+    auto saved = host->copyPluginBankState();
+    require(saved->bank.entries[0] && !saved->bank.entries[42] && !saved->bank.entries[127]
+        && saved->bank.playing == 0 && saved->bank.editing == 42
+        && saved->master_volume_percent == 68 && saved->selected_layer_hint == 0 && saved->editor_tab_hint == 0,
+        "missing references clear their programs and invalidate only missing edit hints");
+    require(peakOf(captureHostNotePcm(*host, 4096)) > 0.001, "other programs keep playing");
+    const auto first = host->pendingStateNotice();
+    require(first && first->kind == Notice::Partial && first->missing.count() == 2
+        && first->missing.test(42) && first->missing.test(127), "both missing addresses retained without an editor");
+    source->bank.playing = 127;
+    send();
+    require(host->copyPluginBankState()->bank.playing == 127
+        && peakOf(captureHostNotePcm(*host, 4096)) == 0, "missing playing slot remains selected and silent");
+    host->acknowledgeStateNotice(first->kind, first->generation);
+    const auto partial = host->pendingStateNotice();
+    require(partial && partial->count == 2, "old dialog acknowledgement preserves a newer notice");
+    host->acknowledgeStateNotice(partial->kind, partial->generation);
+    require(!host->pendingStateNotice(), "confirmed notice is consumed");
+
+    auto wrong = *sccOnlyTimbre().layers.front().base_timbre;
+    wrong.library_id = 9999;
+    wrong.source = TimbreSource::Opll;
+    source->bank.entries[42]->sound.embedded_timbres.push_back(wrong);
+    const auto retained = stateBytes(*host);
+    const auto revision = host->editorStateRestoreRevision();
+    send();
+    require(sameBlock(retained, stateBytes(*host)) && host->editorStateRestoreRevision() == revision,
+        "wrong-source reference rejects the Bank even alongside a missing address");
+    const auto rejected = host->pendingStateNotice();
+    require(rejected && rejected->kind == Notice::Rejected, "wrong-source rejection is reported");
+    host->acknowledgeStateNotice(rejected->kind, rejected->generation);
+    host->setStateInformation(nullptr, 0);
+    require(sameBlock(retained, stateBytes(*host)) && host->editorStateRestoreRevision() == revision,
+        "empty author bytes keep the prior Bank and generation");
+    require(host->pendingStateNotice()->kind == Notice::MissingData, "empty product State has its own notice");
+}
+
+void testStateNoticeAppearsWhenEditorIsOpened() {
+    auto processor = std::make_unique<MgstcAudioProcessor>();
+    processor->setStateInformation(nullptr, 0);
+    auto* messages = juce::MessageManager::getInstance();
+    const auto pumpUntil = [&](auto ready) {
+        for (int n = 0; n < 30 && !ready(); ++n) messages->runDispatchLoopUntil(25);
+        return ready();
+    };
+    std::unique_ptr<juce::AudioProcessorEditor> editor(processor->createEditor());
+    messages->runDispatchLoopUntil(30);
+    require(processor->pendingStateNotice().has_value(), "hidden editor cannot consume a restore notice");
+    editor.reset();
+
+    auto& look = juce::LookAndFeel::getDefaultLookAndFeel();
+    struct RestoreNativeAlerts {
+        juce::LookAndFeel& look;
+        bool native;
+        ~RestoreNativeAlerts() { look.setUsingNativeAlertWindows(native); }
+    } restore{look, look.isUsingNativeAlertWindows()};
+    look.setUsingNativeAlertWindows(false);
+    juce::Component window;
+    window.setSize(900, 680);
+    window.addToDesktop(0);
+    window.setVisible(true);
+    const auto alert = [] {
+        auto* box = dynamic_cast<juce::AlertWindow*>(juce::Component::getCurrentlyModalComponent());
+        return box && box->getName() == juce::String::fromUTF8("MGSTC プロジェクト状態") ? box : nullptr;
+    };
+    editor.reset(processor->createEditor());
+    window.addAndMakeVisible(editor.get());
+    require(pumpUntil([&] { return alert() != nullptr; }), "deferred warning appears in the reopened editor");
+    window.removeChildComponent(editor.get());
+    editor.reset();
+    require(pumpUntil([&] { return alert() == nullptr; }), "editor close dismisses its dialog");
+    require(processor->pendingStateNotice().has_value(), "unconfirmed warning survives editor close");
+
+    editor.reset(processor->createEditor());
+    window.addAndMakeVisible(editor.get());
+    require(pumpUntil([&] { return alert() != nullptr; }), "unconfirmed warning reappears");
+    alert()->triggerButtonClick("OK");
+    require(pumpUntil([&] { return !processor->pendingStateNotice(); }), "OK acknowledges displayed warning");
+}
+
+void testBankSaveSelfVerifiesWithoutChangingLiveState() {
+    using namespace mgstc::plugin;
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    const auto saved = host->copyPluginBankState();
+    auto bytes = serializePluginState(*saved);
+    require(verifySavedPluginState(*saved, bytes), "valid saved Bank verifies against captured author state");
+    bytes[20] = 30;
+    require(!verifySavedPluginState(*saved, bytes), "valid but different saved Bank must not verify");
+    const auto revision = host->editorStateRestoreRevision();
+    Access::setBankStateMasterForSaveTest(*host, 101);
+    require(stateBytes(*host).isEmpty(), "serialization failure produces no product bytes");
+    const auto failed = host->pendingStateNotice();
+    require(failed && failed->kind == MgstcAudioProcessor::StateNoticeKind::SaveFailed
+        && host->copyPluginBankState()->bank.entries[0] && host->editorStateRestoreRevision() == revision,
+        "save failure enqueues a warning and preserves the Bank");
+    Access::setBankStateMasterForSaveTest(*host, 100);
+    require(!stateBytes(*host).isEmpty() && host->pendingStateNotice()->generation == failed->generation,
+        "successful save retains an unread warning");
+}
+
+void testHostLayerIdsFollowExplicitEditorHistory() {
+    using namespace mgstc::plugin;
+    using namespace mgstc::engine;
+    auto state = std::make_unique<PluginBankStateDocument>();
+    state->bank.playing = 127; // exercise author edits without a live audition
+    auto timbre = psgOnlyTimbre();
+    auto second = timbre.layers[0];
+    second.channel = 1;
+    timbre.layers.push_back(second);
+    state->bank.entries[0] = BankProgram::fromSound(timbre);
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    const auto bytes = serializePluginState(*state);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    auto history = host->copyPluginState().sound;
+    require(history.editor_layer_ids == std::optional(std::vector<std::uint64_t>{1, 2}),
+        "editor receives original layer IDs");
+    auto edited = history;
+    require(removeCompositeLayer(edited, 0), "delete first layer");
+    std::uint8_t capacity{};
+    require(host->replaceEditorComposite(edited, true, capacity), "delete editor layer");
+    auto saved = host->copyPluginBankState();
+    const auto& removed = *saved->bank.entries[0];
+    require(removed.layer_ids == std::vector<LayerId>{2}
+        && removed.automation[0].kind == AutomationSlotKind::Tombstone
+        && removed.automation[1].kind == AutomationSlotKind::Live, "delete keeps second layer's slot");
+    require(host->replaceEditorComposite(history, true, capacity), "restore historical identity");
+    saved = host->copyPluginBankState();
+    const auto& restored = *saved->bank.entries[0];
+    require(restored.layer_ids == std::vector<LayerId>{1, 2}
+        && restored.automation[0].kind == AutomationSlotKind::Live
+        && restored.layer_id_high_water == 2, "restoring history revives the original ID and mapping");
+    auto replaced = history;
+    replaced.editor_layer_ids.emplace(); // a whole author snapshot imported from elsewhere
+    require(host->replaceEditorComposite(replaced, true, capacity), "import identical sound");
+    saved = host->copyPluginBankState();
+    const auto& imported = *saved->bank.entries[0];
+    require(imported.layer_ids == std::vector<LayerId>{3, 4}
+        && imported.automation[0].kind == AutomationSlotKind::Tombstone
+        && imported.automation[2].kind == AutomationSlotKind::Live
+        && imported.layer_id_high_water == 4, "import gets fresh IDs even if author values match");
+}
+
+void testInitialEditingUndoReturnsToEmpty() {
+    using namespace mgstc::plugin;
+    auto bank = std::make_unique<PluginBankStateDocument>();
+    bank->bank.editing = 7;
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    const auto bytes = serializePluginState(*bank);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    const auto blank = host->copyPluginState().sound;
+    require(blank.editor_empty_program && blank.layers.empty(), "empty editing address starts with no layers");
+    std::uint8_t capacity{};
+    require(host->replaceEditorComposite(blank, true, capacity)
+        && !host->copyPluginBankState()->bank.entries[7], "unchanged draft does not enroll the slot");
+    auto added = blank;
+    added.layers.push_back(psgOnlyTimbre().layers.front());
+    require(host->replaceEditorComposite(added, true, capacity), "first authoring enrolls slot");
+    const auto recorded = host->copyPluginState().sound;
+    require(!recorded.editor_empty_program && recorded.editor_layer_ids
+        && recorded.editor_layer_ids->front() == 1, "history can capture the new layer identity");
+    require(host->replaceEditorComposite(blank, true, capacity)
+        && !host->copyPluginBankState()->bank.entries[7], "Undo returns the slot to Empty");
+    require(host->replaceEditorComposite(recorded, true, capacity)
+        && host->copyPluginBankState()->bank.entries[7]->layer_ids == *recorded.editor_layer_ids,
+        "Redo uses the original identifier");
+    require(host->replaceEditorComposite(blank, true, capacity), "Undo again");
+    require(host->replaceEditorComposite(added, true, capacity)
+        && host->copyPluginBankState()->bank.entries[7]->layer_ids.front() == 2,
+        "a new branch cannot reuse the undone identifier");
+}
+
+void testBankContentOperationsKeepFixedAddresses() {
+    using namespace mgstc::engine;
+    ProgramBank bank;
+    bank.playing = 4;
+    bank.editing = 8;
+    bank.entries[4] = BankProgram::fromSound(psgOnlyTimbre(), 20);
+    bank.entries[4]->layer_id_high_water = 20;
+    bank.entries[4]->automation[3] = {AutomationSlotKind::Tombstone, 15};
+
+    const auto copy = applyBankOperation(bank, BankOperation::Copy, 4, 8);
+    require(copy.changed && !copy.playing_changed && copy.editing_changed,
+        "copying from playing address leaves playback alone");
+    require(bank.entries[8]->layer_ids == std::vector<LayerId>{1}
+        && bank.entries[8]->layer_id_high_water == 1
+        && bank.entries[8]->automation[3].kind == AutomationSlotKind::Virgin,
+        "copy owns independent identities and does not inherit source tombstones");
+
+    const auto exchange = applyBankOperation(bank, BankOperation::Exchange, 4, 8);
+    require(exchange.changed && exchange.playing_changed && exchange.editing_changed
+        && bank.playing == 4 && bank.editing == 8
+        && bank.entries[8]->layer_id_high_water == 20
+        && bank.entries[8]->automation[3].layer == 15, "exchange preserves positions and moves mappings");
+
+    const auto move = applyBankOperation(bank, BankOperation::Move, 4, 127);
+    require(move.playing_changed && !move.editing_changed && !bank.entries[4]
+        && bank.entries[127] && bank.playing == 4,
+        "move away from playing address selects the silent slot at the same address");
+    const auto overwrite = applyBankOperation(bank, BankOperation::Overwrite, 0, 4,
+        BankProgram::fromSound(CompositeTimbre{}));
+    require(overwrite.playing_changed && bank.entries[4] && bank.entries[4]->sound.layers.empty(),
+        "overwriting playing address with occupied zero-layer content requires publication");
+    const auto clear = applyBankOperation(bank, BankOperation::Clear, 0, 4);
+    require(clear.playing_changed && !bank.entries[4]
+        && !applyBankOperation(bank, BankOperation::Clear, 0, 4).changed,
+        "clear playing address marks Empty; clearing Empty has no effect");
+}
+
+void testBankStateFullOccupancyAndAutomationCapacity() {
+    using namespace mgstc::plugin;
+    using namespace mgstc::engine;
+    auto state = std::make_unique<PluginBankStateDocument>();
+    state->bank.playing = 127;
+    state->bank.editing = 1;
+    for (auto& entry : state->bank.entries) entry = BankProgram::fromSound(psgOnlyTimbre());
+    const std::array<std::size_t, 4> layer_counts{
+        kProbeAutomationSlots - 1, kProbeAutomationSlots, kProbeAutomationSlots + 1, 1024};
+    for (std::size_t index = 0; index < layer_counts.size(); ++index) {
+        auto sound = psgOnlyTimbre();
+        const auto prototype = sound.layers.front();
+        sound.layers.resize(layer_counts[index], prototype);
+        state->bank.entries[index] = BankProgram::fromSound(std::move(sound));
+    }
+    auto& tombstones = *state->bank.entries[126];
+    tombstones.layer_id_high_water = 2048;
+    for (std::size_t index = 1; index < tombstones.automation.size(); ++index)
+        tombstones.automation[index] = {AutomationSlotKind::Tombstone, 1000 + index};
+
+    const auto before = std::chrono::steady_clock::now();
+    const auto bytes = serializePluginState(*state);
+    const auto written = std::chrono::steady_clock::now();
+    const auto restored = parsePluginBankState(bytes.data(), bytes.size());
+    const auto read = std::chrono::steady_clock::now();
+    require(restored.status == PluginStateStatus::Ok && restored.document.bank.playing == 127
+        && restored.document.bank.editing == 1
+        && std::all_of(restored.document.bank.entries.begin(), restored.document.bank.entries.end(),
+            [](const auto& entry) { return entry.has_value(); }),
+        "full occupancy preserves all 128 fixed addresses and both selections");
+    for (std::size_t index = 0; index < layer_counts.size(); ++index) {
+        const auto& entry = *restored.document.bank.entries[index];
+        require(entry.sound.layers.size() == layer_counts[index]
+            && entry.layer_ids.size() == layer_counts[index]
+            && entry.layer_id_high_water == layer_counts[index],
+            "automation frame capacity never truncates authored layers");
+        const auto live = std::count_if(entry.automation.begin(), entry.automation.end(),
+            [](const auto& slot) { return slot.kind == AutomationSlotKind::Live; });
+        require(static_cast<std::size_t>(live) == std::min(layer_counts[index], kProbeAutomationSlots),
+            "only layers within the provisional frame count receive a mapping");
+    }
+    require(serializePluginState(restored.document) == bytes, "dense Bank and tombstones have stable bytes");
+    const auto milliseconds = [](auto duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    std::printf("State v3 full 128 entries with 15/16/17/1024 layers: bytes=%zu write_ms=%.3f read_ms=%.3f\n",
+        bytes.size(), milliseconds(written - before), milliseconds(read - written));
+}
+
 void testPluginProjectRestore() {
     auto composite = documentFrom(compositeTimbre(), 7, {});
     composite.master_volume_percent = 40;
@@ -5147,15 +5630,12 @@ void testPluginProjectRestore() {
         static_cast<const std::uint8_t*>(blob.getData());
     auto future = std::vector<std::uint8_t>(
         blob_begin, blob_begin + blob.getSize());
-    future[8] = 3;
+    future[8] = 4;
     requireRejected(saved, future);
 
     auto impossible = future;
-    impossible[8] = 2;
-    impossible[32] = 101;
-    impossible[33] = 0;
-    impossible[34] = 0;
-    impossible[35] = 0;
+    impossible[8] = 3;
+    impossible[20] = 101;
     require(
         saved.editorMasterVolumePercent() == 40, "guard still at 40");
     requireRejected(saved, impossible);
@@ -8857,10 +9337,10 @@ void testWavMorphPlanVstStateAndReediting() {
             && peakOf(captureHostNotePcm(*legacy_processor, 4096)) == 0,
         "legacy WAV State retains the displaced base and confirmed plans while blocking audio");
     const auto reassigned_blob = stateBytes(*legacy_processor);
-    const auto reassigned_parse = mgstc::plugin::parsePluginState(
+    const auto reassigned_parse = mgstc::plugin::parsePluginBankState(
         reassigned_blob.getData(), reassigned_blob.getSize());
     require(reassigned_parse.status == mgstc::plugin::PluginStateStatus::Ok
-            && sameAuthoringSound(reassigned_parse.document.sound, reassigned),
+            && sameAuthoringSound(mgstc::plugin::projectPluginBankState(reassigned_parse.document).sound, reassigned),
         "retained old base and confirmed plans survive WAV-free Plugin State serialization");
     EditorAccess::undo(editor);
     require(sameAuthoringSound(EditorAccess::sound(editor), picker_source) && sameAuthoringSound(processor.copyPluginState().sound, picker_source),
@@ -9559,7 +10039,16 @@ int main() {
         if (std::getenv("MGSTC_COMMON_HOST_UI_ONLY")) {
             testPluginConflictedStatePreservesAuthoringAndSilencesProgram();
             testPluginLegacyImportedTimingPreservesAuthoring();
+            testPluginBankStateWire();
             testPluginStateFoundation();
+            testHostBankStateKeepsPlayingAndEditingIndependent();
+            testBankRestoreRecoversMissingSnapshotsByProgram();
+            testBankSaveSelfVerifiesWithoutChangingLiveState();
+            testStateNoticeAppearsWhenEditorIsOpened();
+            testHostLayerIdsFollowExplicitEditorHistory();
+            testInitialEditingUndoReturnsToEmpty();
+            testBankContentOperationsKeepFixedAddresses();
+            testBankStateFullOccupancyAndAutomationCapacity();
             testPluginProjectRestore();
             testPluginEditor();
             testCompositePlaybackWaveform();
@@ -9650,9 +10139,18 @@ int main() {
         testHostRateOverdueNoteIsAppliedNow();
         testPluginConflictedStatePreservesAuthoringAndSilencesProgram();
         testPluginLegacyImportedTimingPreservesAuthoring();
+        testPluginBankStateWire();
         testPluginStateFoundation();
         testWideSoftwareLfoMatchesDirectEngineCoreWithPitchEnvelope();
         testSccMorphPluginStateCompatibility();
+        testHostBankStateKeepsPlayingAndEditingIndependent();
+        testBankRestoreRecoversMissingSnapshotsByProgram();
+        testBankSaveSelfVerifiesWithoutChangingLiveState();
+        testStateNoticeAppearsWhenEditorIsOpened();
+        testHostLayerIdsFollowExplicitEditorHistory();
+        testInitialEditingUndoReturnsToEmpty();
+        testBankContentOperationsKeepFixedAddresses();
+        testBankStateFullOccupancyAndAutomationCapacity();
         testPluginProjectRestore();
         testPluginEditor();
         testOwnedEditorPendingTargetKeepsSnapshot();

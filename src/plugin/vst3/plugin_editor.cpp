@@ -146,19 +146,118 @@ MgstcAudioProcessorEditor::MgstcAudioProcessorEditor(
     }
     processor_.setEditorStateRestoredCallback([this, hydrated_revision = revision]() mutable {
         const auto restored_revision = context_.stateRestoreRevision();
-        if (restored_revision == hydrated_revision) return;
-        library_manager_window_.reset();
-        spectrogram_input_target_ = 0;
-        scc_window_.reset();
-        opll_window_.reset();
-        composite_->restoreHostState(processor_.copyPluginState().sound);
-        context_.acknowledgeStateRestore(restored_revision);
-        hydrated_revision = restored_revision;
+        if (restored_revision != hydrated_revision) {
+            library_manager_window_.reset();
+            spectrogram_input_target_ = 0;
+            scc_window_.reset();
+            opll_window_.reset();
+            composite_->restoreHostState(processor_.copyPluginState().sound);
+            context_.acknowledgeStateRestore(restored_revision);
+            hydrated_revision = restored_revision;
+        }
+        scheduleStateNotice();
     });
+    scheduleStateNotice();
+}
+
+void MgstcAudioProcessorEditor::visibilityChanged() {
+    scheduleStateNotice();
+}
+
+void MgstcAudioProcessorEditor::parentHierarchyChanged() {
+    scheduleStateNotice();
+}
+
+void MgstcAudioProcessorEditor::scheduleStateNotice() {
+    if (editor_closing_ || state_notice_scheduled_) return;
+    state_notice_scheduled_ = true;
+    const juce::Component::SafePointer<MgstcAudioProcessorEditor> safe(this);
+    if (!juce::MessageManager::callAsync([safe] {
+        if (!safe || safe->editor_closing_) return;
+        safe->state_notice_scheduled_ = false;
+        safe->showPendingStateNotice();
+    })) state_notice_scheduled_ = false;
+}
+
+void MgstcAudioProcessorEditor::timerCallback() {
+    showPendingStateNotice();
+}
+
+void MgstcAudioProcessorEditor::showPendingStateNotice() {
+    const auto notice = processor_.pendingStateNotice();
+    if (!notice) {
+        stopTimer();
+        return;
+    }
+    if (!isTimerRunning()) startTimer(250);
+    if (!isShowing()) {
+        dismissed_notice_ = 0;
+        if (state_notice_showing_) {
+            state_notice_showing_ = false;
+            ++state_notice_presentation_;
+            state_notice_dialog_.close();
+        }
+        return;
+    }
+    if (state_notice_showing_ || notice->generation == dismissed_notice_) return;
+
+    using Kind = MgstcAudioProcessor::StateNoticeKind;
+    juce::String message;
+    switch (notice->kind) {
+    case Kind::MissingData:
+        message = juce::String::fromUTF8("プロジェクトにMGSTCの保存データがありません。現在の状態を保持しました。");
+        break;
+    case Kind::Rejected: {
+        const auto reason = notice->restore_status == PluginStateStatus::UnsupportedVersion
+            ? "対応していない保存形式です。"
+            : notice->restore_status == PluginStateStatus::Ok
+                ? "読み込んだ音色を適用できませんでした。"
+                : "保存データが破損しているか、読み込み上限を超えています。";
+        message = juce::String::fromUTF8(reason) + juce::String::fromUTF8("現在の状態を保持しました。");
+        break;
+    }
+    case Kind::Partial: {
+        juce::StringArray addresses;
+        for (std::size_t address = 0; address < notice->missing.size(); ++address)
+            if (notice->missing.test(address))
+                addresses.add("P" + juce::String(static_cast<int>(address + 1)).paddedLeft('0', 3));
+        message = juce::String::fromUTF8("参照音色が欠けている番地を空にし、読み込める番地を復元しました。")
+            + "\n\n" + addresses.joinIntoString(", ");
+        break;
+    }
+    case Kind::SaveFailed:
+        message = juce::String::fromUTF8("MGSTCの保存データを生成できませんでした。現在の音色と設定は保持されています。");
+        break;
+    case Kind::Count: return;
+    }
+    if (notice->count > 1)
+        message += "\n\n" + juce::String::fromUTF8("発生回数 ") + juce::String(static_cast<juce::uint64>(notice->count));
+    state_notice_showing_ = true;
+    const auto presentation = ++state_notice_presentation_;
+    const juce::Component::SafePointer<MgstcAudioProcessorEditor> safe(this);
+    state_notice_dialog_ = juce::AlertWindow::showScopedAsync(juce::MessageBoxOptions()
+        .withIconType(juce::MessageBoxIconType::WarningIcon)
+        .withTitle(juce::String::fromUTF8("MGSTC プロジェクト状態"))
+        .withMessage(message)
+        .withButton(juce::MessageBoxButtonOptions{"OK", 1}.withPreferredAction())
+        .withAssociatedComponent(this),
+        [safe, notice = *notice, presentation](int result) {
+            if (!safe || safe->editor_closing_ || safe->state_notice_presentation_ != presentation
+                || !safe->isShowing()) return;
+            safe->state_notice_showing_ = false;
+            if (result == 1)
+                safe->processor_.acknowledgeStateNotice(notice.kind, notice.generation);
+            else
+                safe->dismissed_notice_ = notice.generation;
+            safe->scheduleStateNotice();
+        });
 }
 
 MgstcAudioProcessorEditor::~MgstcAudioProcessorEditor() {
+    editor_closing_ = true;
+    stopTimer();
     processor_.setEditorStateRestoredCallback({});
+    state_notice_dialog_.close();
     spectrogram_window_.reset();
     library_manager_window_.reset();
     scc_window_.reset();

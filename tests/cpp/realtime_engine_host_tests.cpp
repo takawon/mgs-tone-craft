@@ -56,6 +56,22 @@ double peakOf(const std::array<float, 1600>& pcm) {
     return peak;
 }
 
+void testProgramCommandWaitsForMatchingPublication() {
+    using namespace mgstc::engine;
+    RealtimeEngineHost host;
+    auto edit = host.beginProgramEdit();
+    require(edit.valid(), "reserve paired program");
+    require(host.submitProgram(edit, {}, 2), "queue paired program");
+    require(host.submit(EngineCommand::stop()), "queue command after paired program");
+
+    host.servicePendingControlCommands();
+    require(host.pendingCommandCount() == 2, "unpublished program and its successor stay queued");
+    require(host.servicePublishedProgram(1), "service earlier publication");
+    require(host.pendingCommandCount() == 2, "earlier publication must not activate newer engine");
+    require(host.servicePublishedProgram(2), "service matching publication");
+    require(host.pendingCommandCount() == 0, "matching publication releases queued commands");
+}
+
 void testRealtimeNoteOnRendersWithoutSpscNoteCommands() {
     using namespace mgstc::engine;
     RealtimeEngineHost host;
@@ -324,6 +340,7 @@ void testScopeRequestsRemainNonblockingAndRejectPreviousCaptureLifetime() {
 
 int main() {
     try {
+        testProgramCommandWaitsForMatchingPublication();
         testRealtimeNoteOnRendersWithoutSpscNoteCommands();
         testRealtimeNoteOnDoesNotAffectPriorSamples();
         testTwoHostsDoNotShareNoteState();

@@ -30,7 +30,7 @@ struct TagChoice {
     if (tags.empty()) {
         return empty_text;
     }
-    auto text = juce::String::fromUTF8(tags.front().c_str());
+    auto text = authorTextFromUtf8(tags.front());
     if (tags.size() > 1) {
         text += "  +"
             + juce::String(static_cast<int>(tags.size() - 1));
@@ -400,7 +400,7 @@ private:
         const auto filter = filter_.getText().trim();
         for (std::size_t index = 0; index < available_.size(); ++index) {
             const auto& choice = available_[index];
-            auto label = juce::String::fromUTF8(choice.name.c_str());
+            auto label = authorTextFromUtf8(choice.name);
             if (!(filter.isEmpty()
                   || label.containsIgnoreCase(filter))) {
                 continue;

@@ -265,6 +265,9 @@ bool removeCompositeLayer(
     if (layer_index >= timbre.layers.size()) {
         return false;
     }
+    if (timbre.editor_layer_ids && layer_index < timbre.editor_layer_ids->size())
+        timbre.editor_layer_ids->erase(timbre.editor_layer_ids->begin()
+            + static_cast<std::ptrdiff_t>(layer_index));
     timbre.layers.erase(
         timbre.layers.begin() + static_cast<std::ptrdiff_t>(layer_index));
     return true;

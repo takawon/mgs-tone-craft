@@ -136,6 +136,7 @@ public:
     void setEditorSession(EditorSession* session) noexcept;
     void setPlaybackTempo(int tempo_bpm);
     void applySessionAllocationStarts(engine::CompositeTimbre& timbre) const;
+    void setLayerEditIds(const std::vector<std::uint64_t>& ids);
     void setTimbre(
         const engine::CompositeTimbre& timbre,
         bool reset_scroll_extent = false);

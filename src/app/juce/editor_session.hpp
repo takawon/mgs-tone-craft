@@ -132,6 +132,8 @@ struct AuditionResult {
     bool deferred{false};
     bool update_allocator{false};
     std::uint8_t voice_capacity{1};
+    std::optional<std::vector<std::uint64_t>> accepted_layer_ids;
+    bool accepted_empty_program{};
 };
 
 struct SharedAuditionRequest {

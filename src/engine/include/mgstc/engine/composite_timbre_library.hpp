@@ -91,7 +91,8 @@ private:
 deserializeCompositeSoundPayload(
     std::string_view blob,
     std::uint32_t payload_version,
-    std::string* error = nullptr);
+    std::string* error = nullptr,
+    std::size_t* allocation_budget = nullptr);
 
 // SQLite composite sound-only blob. Independent of portable .mgstc format 26.
 inline constexpr std::uint32_t kCompositeSoundPayloadVersion = 8;

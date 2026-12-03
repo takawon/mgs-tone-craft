@@ -6770,6 +6770,10 @@ public:
         if (edit_callback_) publishEdit(true, true);
     }
 
+    void setLayerEditIds(const std::vector<std::uint64_t>& ids) {
+        if (ids.size() == timbre_.layers.size()) timbre_.editor_layer_ids = ids;
+    }
+
     void setTimbre(
         const mgstc::engine::CompositeTimbre& timbre,
         bool reset_scroll_extent = false) {
@@ -15454,6 +15458,10 @@ void CompositeTimeline::cancelPendingDialogs() {
 
 void CompositeTimeline::applySessionAllocationStarts(engine::CompositeTimbre& timbre) const {
     impl_->applySessionAllocationStarts(timbre);
+}
+
+void CompositeTimeline::setLayerEditIds(const std::vector<std::uint64_t>& ids) {
+    impl_->setLayerEditIds(ids);
 }
 
 void CompositeTimeline::setTimbre(

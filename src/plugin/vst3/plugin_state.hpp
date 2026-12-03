@@ -2,12 +2,13 @@
 
 #pragma once
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "mgstc/engine/composite_timbre.hpp"
+#include "mgstc/engine/program_bank.hpp"
 
 namespace mgstc::plugin {
 
@@ -75,5 +76,42 @@ struct PluginStateParseResult {
 [[nodiscard]] PluginStateParseResult parsePluginState(
     const void* data,
     std::size_t size);
+
+inline constexpr std::uint32_t kPluginBankStateSchemaVersion = 3;
+// Provisional measurement limit. The published State limit depends on DAW measurements.
+inline constexpr std::size_t kProbePluginBankStateBytes = 32U * 1024U * 1024U;
+
+struct PluginBankStateDocument {
+    mgstc::engine::ProgramBank bank;
+    std::uint32_t master_volume_percent{100};
+    mgstc::engine::LayerId selected_layer_hint{};
+    std::uint32_t editor_tab_hint{};
+};
+
+struct PluginBankStateParseResult {
+    PluginStateStatus status{PluginStateStatus::Empty};
+    PluginBankStateDocument document{};
+};
+
+[[nodiscard]] std::vector<std::uint8_t> serializePluginState(
+    const PluginBankStateDocument& document);
+
+using BankAddresses = std::bitset<mgstc::engine::kProgramBankSlots>;
+
+struct BankSnapshotReferences {
+    BankAddresses missing;
+    bool wrong_source{};
+};
+
+[[nodiscard]] BankSnapshotReferences inspectBankSnapshotReferences(
+    const PluginBankStateDocument& document);
+[[nodiscard]] bool verifySavedPluginState(
+    const PluginBankStateDocument& document, const std::vector<std::uint8_t>& bytes);
+
+[[nodiscard]] PluginStateDocument projectPluginBankState(const PluginBankStateDocument& document);
+[[nodiscard]] PluginBankStateDocument migratePluginStateDocument(PluginStateDocument old);
+
+[[nodiscard]] PluginBankStateParseResult parsePluginBankState(
+    const void* data, std::size_t size);
 
 }  // namespace mgstc::plugin

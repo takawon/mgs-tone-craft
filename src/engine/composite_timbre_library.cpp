@@ -352,7 +352,17 @@ private:
 
 class BinaryReader {
 public:
-    explicit BinaryReader(std::string_view data) : data_(data) {}
+    explicit BinaryReader(std::string_view data, std::size_t* allocation_budget = nullptr)
+        : data_(data), allocation_budget_(allocation_budget) {}
+
+    template <typename Element>
+    bool collectionFits(std::size_t count, std::size_t minimum_wire_bytes) {
+        if (allocation_budget_ == nullptr) return true;
+        if (count > (data_.size() - position_) / minimum_wire_bytes
+            || count > *allocation_budget_ / sizeof(Element)) return false;
+        *allocation_budget_ -= count * sizeof(Element);
+        return true;
+    }
 
     bool unsignedInteger(
         std::uint64_t& value,
@@ -404,7 +414,7 @@ public:
         std::uint32_t size{};
         if (!integer(size, 4)
             || size > kMaximumStringSize
-            || position_ + size > data_.size()) {
+            || size > data_.size() - position_ || !collectionFits<char>(size, 1)) {
             return false;
         }
         value.assign(data_.substr(position_, size));
@@ -483,6 +493,7 @@ public:
                     || size != static_cast<std::uint32_t>(value.scc_morph.intermediate_count) + 2)
                     return false;
                 SccMorphPlan plan;
+                if (!collectionFits<SccMorphPoint>(size, 12)) return false;
                 plan.points.resize(size);
                 for (auto& point : plan.points) {
                     std::uint64_t position{};
@@ -560,6 +571,7 @@ public:
             || count > kMaximumCollectionSize) {
             return false;
         }
+        if (!collectionFits<EnvelopeEvent>(count, 13)) return false;
         value.events.resize(count);
         return std::all_of(
             value.events.begin(),
@@ -662,6 +674,7 @@ public:
             || layer_count > 1024) {
             return false;
         }
+        if (!collectionFits<CompositeLayer>(layer_count, 4)) return false;
         value.layers.resize(layer_count);
         for (auto& layer : value.layers) {
             EnvelopeTimeline legacy_volume_timeline;
@@ -753,6 +766,7 @@ public:
                 || automation_count > kMaximumCollectionSize) {
                 return false;
             }
+            if (!collectionFits<EnvelopeEvent>(automation_count, 13)) return false;
             layer.timbre_automation.resize(automation_count);
             if (!std::all_of(
                     layer.timbre_automation.begin(),
@@ -868,6 +882,7 @@ public:
                     || profile_count > kMaximumCollectionSize) {
                     return false;
                 }
+                if (!collectionFits<CompositeModulationProfile>(profile_count, 10)) return false;
                 layer.modulation_profiles.resize(profile_count);
                 for (auto& profile : layer.modulation_profiles) {
                     if (!enumeration(profile.target, format_version_ >= 25 ? 4 : 3)
@@ -883,6 +898,7 @@ public:
                     || profile_count > kMaximumCollectionSize) {
                     return false;
                 }
+                if (!collectionFits<OpllRegisterAutoProfile>(profile_count, 10)) return false;
                 layer.register_auto_profiles.resize(profile_count);
                 for (auto& profile : layer.register_auto_profiles) {
                     if (!enumeration(profile.target, format_version_ >= 25 ? 2 : 1)
@@ -898,6 +914,7 @@ public:
                     || profile_count > kMaximumCollectionSize) {
                     return false;
                 }
+                if (!collectionFits<CompositeDerivedCommandPlacement>(profile_count, 10)) return false;
                 layer.derived_command_placements.resize(profile_count);
                 for (auto& placement : layer.derived_command_placements) {
                     if (!integer(placement.count, 4)
@@ -938,6 +955,7 @@ public:
                 || embedded_count > kMaximumCollectionSize) {
                 return false;
             }
+            if (!collectionFits<SavedTimbreReference>(embedded_count, 16)) return false;
             value.embedded_timbres.resize(embedded_count);
             for (auto& reference_value : value.embedded_timbres) {
                 if (!reference(reference_value)) {
@@ -978,6 +996,7 @@ public:
         if (value.change_speed == 0) {
             value.change_speed = 1;
         }
+        if (!collectionFits<std::uint8_t>(curve_size, 1)) return false;
         value.free_curve.resize(curve_size);
         for (auto& point : value.free_curve) {
             if (!integer(point, 1)) {
@@ -1010,6 +1029,7 @@ public:
 
 private:
     std::string_view data_;
+    std::size_t* allocation_budget_;
     std::size_t position_{};
     std::uint32_t format_version_{};
 };
@@ -1051,9 +1071,10 @@ std::string serializeCompositeSoundPayload(const CompositeTimbre& timbre) {
 std::optional<CompositeTimbre> deserializeCompositeSoundPayload(
     std::string_view blob,
     std::uint32_t payload_version,
-    std::string* error) {
+    std::string* error,
+    std::size_t* allocation_budget) {
     CompositeTimbre timbre;
-    BinaryReader reader(blob);
+    BinaryReader reader(blob, allocation_budget);
     if (!reader.soundPayload(timbre, payload_version)) {
         if (error) {
             *error = "invalid composite sound payload";

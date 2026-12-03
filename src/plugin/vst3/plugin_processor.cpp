@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <new>
 #include <span>
 
 #if JUCE_WINDOWS
@@ -315,8 +316,8 @@ void MgstcAudioProcessor::prepareToPlay(
     host_rate_hz_ = 0;
     host_prepared_.store(true, std::memory_order_release);
     if (program_ready_.load(std::memory_order_acquire)) {
-        const auto index = published_plan_.load(std::memory_order_acquire);
-        const auto capacity = plan_slots_[index].voice_capacity;
+        applyCommittedPlaybackPlan();
+        const auto capacity = activePlan().voice_capacity;
         voices_.setActiveChannelCount(capacity == 0 ? 1 : capacity);
         voices_.setPolyphonic(true);
     }
@@ -354,12 +355,10 @@ void MgstcAudioProcessor::prepareToPlay(
         latency = 0;
     }
     reportPluginLatency(latency);
-    master_volume_gain_ = static_cast<float>(
-        std::clamp(
-            editor_master_volume_percent_.load(std::memory_order_relaxed),
-            0,
-            100))
-        / 100.0F;
+    const auto setting = master_target_.load(std::memory_order_acquire);
+    if ((setting >> 7U) <= plan_epochs_[applied_plan_])
+        applied_master_percent_ = static_cast<int>(setting & 127U);
+    master_volume_gain_ = static_cast<float>(applied_master_percent_) / 100.0F;
     observed_output_revision_ = engine_.outputRoutingRevision();
 }
 
@@ -434,14 +433,14 @@ void MgstcAudioProcessor::processBlock(
         mgstc::engine::RealtimeEngineHost& engine;
         juce::AudioBuffer<float>& buffer;
         bool offline;
-        const std::atomic<bool>& authoring_conflict;
+        const bool& authoring_conflict;
         ~FinalHardwareSilence() {
-            if (authoring_conflict.load(std::memory_order_acquire)
+            if (authoring_conflict
                 || (!offline && engine.soundOutputKind()
                     == mgstc::engine::SoundOutputKind::MAmidiMemo))
                 buffer.clear();
         }
-    } hardware_silence{engine_, buffer, offline, authoring_conflict_blocked_};
+    } hardware_silence{engine_, buffer, offline, applied_authoring_mute_};
     const auto output_revision = engine_.outputRoutingRevision();
     const bool offline_mode_changed = previous_block_offline_ != offline;
     previous_block_offline_ = offline;
@@ -1207,12 +1206,10 @@ void MgstcAudioProcessor::applyMasterVolume(
     if (num_samples <= 0 || buffer.getNumChannels() <= 0) {
         return;
     }
-    const float target =
-        static_cast<float>(std::clamp(
-            editor_master_volume_percent_.load(std::memory_order_relaxed),
-            0,
-            100))
-        / 100.0F;
+    const auto setting = master_target_.load(std::memory_order_acquire);
+    if ((setting >> 7U) <= plan_epochs_[applied_plan_])
+        applied_master_percent_ = static_cast<int>(setting & 127U);
+    const float target = static_cast<float>(applied_master_percent_) / 100.0F;
     float gain = master_volume_gain_;
     if (std::abs(gain - target) <= 1.0e-7F) {
         master_volume_gain_ = target;
@@ -1290,54 +1287,134 @@ void MgstcAudioProcessor::changeProgramName(
     int /*index*/,
     const juce::String& /*newName*/) {}
 
-void MgstcAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
-    if (onAudioThread()) {
-        return;
+namespace {
+
+bool replaceEditedSound(
+    mgstc::engine::BankProgram& program, mgstc::engine::CompositeTimbre sound) {
+    using namespace mgstc::engine;
+    std::vector<LayerId> ids(sound.layers.size());
+    if (sound.editor_layer_ids) {
+        if (sound.editor_layer_ids->size() > ids.size()) return false;
+        std::copy(sound.editor_layer_ids->begin(), sound.editor_layer_ids->end(), ids.begin());
+    } else {
+        // Non-editor callers can update the existing positional snapshot.
+        std::copy_n(program.layer_ids.begin(), std::min(ids.size(), program.layer_ids.size()),
+            ids.begin());
     }
-    const auto bytes = serializePluginState(copyPluginState());
-    if (bytes.empty()) {
+    auto unique = ids;
+    std::sort(unique.begin(), unique.end());
+    const auto first = std::upper_bound(unique.begin(), unique.end(), LayerId{});
+    if (first != unique.end() && (unique.back() > program.layer_id_high_water
+            || std::adjacent_find(first, unique.end()) != unique.end())) return false;
+
+    for (auto& mapping : program.automation) {
+        if (mapping.kind != AutomationSlotKind::Virgin)
+            mapping.kind = std::binary_search(first, unique.end(), mapping.layer)
+                ? AutomationSlotKind::Live : AutomationSlotKind::Tombstone;
+    }
+    for (auto& id : ids) {
+        if (id != 0) continue;
+        if (program.layer_id_high_water == std::numeric_limits<LayerId>::max()) return false;
+        id = ++program.layer_id_high_water;
+        const auto slot = std::find_if(program.automation.begin(), program.automation.end(),
+            [](const AutomationSlot& mapping) { return mapping.kind == AutomationSlotKind::Virgin; });
+        if (slot != program.automation.end()) *slot = {AutomationSlotKind::Live, id};
+    }
+    sound.editor_layer_ids.reset();
+    sound.editor_empty_program = false;
+    program.sound = std::move(sound);
+    program.layer_ids = std::move(ids);
+    return true;
+}
+
+} // namespace
+
+void MgstcAudioProcessor::getStateInformation(juce::MemoryBlock& destData) try {
+    if (onAudioThread()) return;
+    const auto state = copyPluginBankState();
+    const auto bytes = serializePluginState(*state);
+    if (!verifySavedPluginState(*state, bytes)) {
         destData.reset();
+        publishStateNotice(StateNoticeKind::SaveFailed);
         return;
     }
     destData.replaceAll(bytes.data(), bytes.size());
+} catch (const std::bad_alloc&) {
+    destData.reset();
+    publishStateNotice(StateNoticeKind::SaveFailed);
 }
 
-void MgstcAudioProcessor::setStateInformation(
-    const void* data,
-    int sizeInBytes) {
+void MgstcAudioProcessor::setStateInformation(const void* data, int sizeInBytes) try {
     if (onAudioThread()) {
         state_audio_reject_count_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const auto parsed = parsePluginState(
-        data,
-        sizeInBytes > 0 ? static_cast<std::size_t>(sizeInBytes) : 0);
-    if (parsed.status != PluginStateStatus::Ok) {
+    if (sizeInBytes == 0 || (sizeInBytes > 0 && data == nullptr)) {
+        publishStateNotice(StateNoticeKind::MissingData);
         return;
     }
-    const auto mode = host_prepared_.load(std::memory_order_acquire)
-        ? CommitMode::Live
-        : CommitMode::Offline;
-    if (commitPluginState(parsed.document, mode, true, nullptr, {}, true)) {
-        notifyEditorStateRestored();
+    auto parsed = parsePluginBankState(data, sizeInBytes > 0 ? static_cast<std::size_t>(sizeInBytes) : 0);
+    if (parsed.status != PluginStateStatus::Ok) {
+        publishStateNotice(StateNoticeKind::Rejected, {}, parsed.status);
+        return;
     }
+    auto& document = parsed.document;
+    const auto refs = inspectBankSnapshotReferences(document);
+    if (refs.wrong_source) {
+        publishStateNotice(StateNoticeKind::Rejected);
+        return;
+    }
+    for (std::size_t address = 0; address < document.bank.entries.size(); ++address) {
+        if (!refs.missing.test(address)) continue;
+        auto& entry = document.bank.entries[address];
+        // Preserve rejection of independent errors that coincide with a missing reference.
+        if (mgstc::engine::mgsCompositeAuthoringIssue(entry->sound)
+            && !mgstc::engine::mgsCompositeHasOnlyRepairableAuthoringIssues(entry->sound)) {
+            publishStateNotice(StateNoticeKind::Rejected);
+            return;
+        }
+        entry.reset();
+        if (address == document.bank.editing) {
+            document.selected_layer_hint = 0;
+            document.editor_tab_hint = 0;
+        }
+    }
+    auto bank = std::make_unique<PluginBankStateDocument>(std::move(document));
+    auto editing = projectPluginBankState(*bank);
+    const auto mode = host_prepared_.load(std::memory_order_acquire)
+        ? CommitMode::Live : CommitMode::Offline;
+    if (!commitPluginState(std::move(editing), mode, true, nullptr, {}, true, std::move(bank))) {
+        publishStateNotice(StateNoticeKind::Rejected, {}, PluginStateStatus::Ok);
+        return;
+    }
+    if (refs.missing.any()) publishStateNotice(StateNoticeKind::Partial, refs.missing);
+    notifyEditorStateRestored();
+} catch (const std::bad_alloc&) {
+    publishStateNotice(StateNoticeKind::Rejected);
+}
+
+std::unique_ptr<PluginBankStateDocument> MgstcAudioProcessor::copyPluginBankState() const {
+    if (onAudioThread()) return {};
+    std::lock_guard<std::mutex> lock(state_mu_);
+    auto copy = std::make_unique<PluginBankStateDocument>(*bank_state_);
+    copy->master_volume_percent = static_cast<std::uint32_t>(editorMasterVolumePercent());
+    return copy;
 }
 
 PluginStateDocument MgstcAudioProcessor::copyPluginState() const {
-    if (onAudioThread()) {
-        return {};
-    }
+    if (onAudioThread()) return {};
     std::lock_guard<std::mutex> lock(state_mu_);
-    PluginStateDocument document;
-    document.editor = editor_;
-    document.library_id = library_id_;
-    document.master_volume_percent = static_cast<std::uint32_t>(
-        std::clamp(
-            editor_master_volume_percent_.load(std::memory_order_relaxed),
-            0,
-            100));
-    document.sound = sound_;
-    return document;
+    auto copy = projectPluginBankState(*bank_state_);
+    copy.master_volume_percent = static_cast<std::uint32_t>(editorMasterVolumePercent());
+    return copy;
+}
+
+std::pair<bool, std::vector<std::uint64_t>> MgstcAudioProcessor::copyEditingIdentity() const {
+    if (onAudioThread()) return {};
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const auto& bank = bank_state_->bank;
+    const auto& entry = bank.entries[bank.editing];
+    return {!entry, entry ? entry->layer_ids : std::vector<std::uint64_t>{}};
 }
 
 bool MgstcAudioProcessor::replacePluginState(PluginStateDocument document) {
@@ -1353,8 +1430,39 @@ bool MgstcAudioProcessor::replacePluginState(PluginStateDocument document) {
     return true;
 }
 
+std::optional<MgstcAudioProcessor::StateNotice> MgstcAudioProcessor::pendingStateNotice() const {
+    std::lock_guard lock(state_notice_mu_);
+    std::optional<StateNotice> next;
+    for (const auto& notice : state_notices_) {
+        if (notice.count && (!next || notice.generation < next->generation)) next = notice;
+    }
+    return next;
+}
+
+void MgstcAudioProcessor::acknowledgeStateNotice(StateNoticeKind kind, std::uint64_t generation) {
+    std::lock_guard lock(state_notice_mu_);
+    auto& notice = state_notices_[static_cast<std::size_t>(kind)];
+    if (notice.generation == generation) notice = {};
+}
+
+void MgstcAudioProcessor::publishStateNotice(StateNoticeKind kind, BankAddresses missing,
+                                             PluginStateStatus restore_status) {
+    {
+        std::lock_guard lock(state_notice_mu_);
+        auto& notice = state_notices_[static_cast<std::size_t>(kind)];
+        notice.kind = kind;
+        notice.generation = ++state_notice_generation_;
+        ++notice.count;
+        notice.missing |= missing;
+        notice.restore_status = restore_status;
+    }
+    if (juce::MessageManager::getInstanceWithoutCreating()) triggerAsyncUpdate();
+}
+
 void MgstcAudioProcessor::notifyEditorStateRestored() {
-    if (juce::MessageManager::getInstance()->isThisTheMessageThread()) {
+    auto* messages = juce::MessageManager::getInstanceWithoutCreating();
+    if (!messages) return;
+    if (messages->isThisTheMessageThread()) {
         cancelPendingUpdate();
         handleAsyncUpdate();
     } else {
@@ -1380,16 +1488,34 @@ void MgstcAudioProcessor::clearAudioThreadForTest() noexcept {
 }
 
 std::uint8_t MgstcAudioProcessor::pickPlanSlot() const noexcept {
-    const auto published = published_plan_.load(std::memory_order_acquire);
-    const auto acknowledged =
-        acknowledged_plan_.load(std::memory_order_acquire);
-    for (std::uint8_t index = 0; index < plan_slots_.size(); ++index) {
-        if (index != published && index != acknowledged) {
-            return index;
-        }
+    const auto state = plan_publication_.load(std::memory_order_acquire);
+    for (std::uint8_t i = 0; i < plan_slots_.size(); ++i) {
+        if (i != (state & 3U) && (state & (4U << i)) == 0) return i;
     }
-    return static_cast<std::uint8_t>(
-        (published + 1U) % plan_slots_.size());
+    return 0xff;
+}
+
+std::uint8_t MgstcAudioProcessor::queuePlaybackPlan(
+    mgstc::engine::ProgramEdit& edit, mgstc::engine::CompositePlaybackPlan plan,
+    std::uint64_t silence_epoch, int master_percent, bool mute_for_repair) {
+    const auto index = pickPlanSlot();
+    if (index == 0xff) return index;
+    const auto epoch = publication_epoch_ + 1;
+    plan_slots_[index] = std::move(plan);
+    plan_silence_epochs_[index] = silence_epoch;
+    plan_epochs_[index] = epoch;
+    plan_master_percent_[index] = master_percent;
+    plan_authoring_mutes_[index] = mute_for_repair;
+    if (!engine_.submitProgram(edit, {}, epoch)) return 0xff;
+    publication_epoch_ = epoch;
+    return index;
+}
+
+void MgstcAudioProcessor::publishPlaybackPlan(std::uint8_t index) noexcept {
+    auto state = plan_publication_.load(std::memory_order_acquire);
+    while (!plan_publication_.compare_exchange_weak(
+        state, static_cast<std::uint8_t>((state & ~3U) | index),
+        std::memory_order_acq_rel, std::memory_order_acquire)) {}
 }
 
 const mgstc::engine::CompositePlaybackPlan&
@@ -1398,25 +1524,37 @@ MgstcAudioProcessor::activePlan() const noexcept {
 }
 
 void MgstcAudioProcessor::applyCommittedPlaybackPlan() noexcept {
-    const auto index = published_plan_.load(std::memory_order_acquire);
-    acknowledged_plan_.store(index, std::memory_order_release);
-    engine_.servicePendingControlCommands();
+    auto state = plan_publication_.load(std::memory_order_acquire);
+    const auto index = static_cast<std::uint8_t>(state & 3U);
+    if (index == applied_plan_) {
+        engine_.servicePendingControlCommands();
+        serviceOpllKeyoffSilence();
+        return;
+    }
+    // Pin the new slot without releasing the one currently in use. The
+    // engine's realtime gate may be busy during an output routing change.
+    const auto pin = static_cast<std::uint8_t>(4U << index);
+    if (!plan_publication_.compare_exchange_strong(
+            state, static_cast<std::uint8_t>(state | pin),
+            std::memory_order_acq_rel, std::memory_order_acquire)) return;
+    if (!engine_.servicePublishedProgram(plan_epochs_[index])) {
+        plan_publication_.fetch_and(static_cast<std::uint8_t>(~pin), std::memory_order_release);
+        return;
+    }
     const auto silence_epoch = plan_silence_epochs_[index];
     if (silence_epoch != applied_silence_epoch_) {
-        // Only Audio owns SRC history. A later repaired plan retains this
-        // boundary if no callback consumed the intermediate silent program.
         src_.reset();
         if (use_src_ && sample_rate_ok_) src_.primeWithSilence();
         applied_silence_epoch_ = silence_epoch;
     }
-    if (index == applied_plan_) {
-        serviceOpllKeyoffSilence();
-        return;
-    }
     resetPlaybackState(true);
+    const auto old_pin = static_cast<std::uint8_t>(4U << applied_plan_);
     applied_plan_ = index;
-    const auto capacity = plan_slots_[index].voice_capacity;
+    applied_master_percent_ = plan_master_percent_[index];
+    applied_authoring_mute_ = plan_authoring_mutes_[index];
+    const auto capacity = activePlan().voice_capacity;
     voices_.setActiveChannelCount(capacity == 0 ? 1 : capacity);
+    plan_publication_.fetch_and(static_cast<std::uint8_t>(~old_pin), std::memory_order_release);
     serviceOpllKeyoffSilence();
 }
 
@@ -1426,7 +1564,8 @@ bool MgstcAudioProcessor::commitPluginState(
     bool polyphonic,
     std::uint8_t* voice_capacity,
     std::optional<std::uint64_t> expected_restore_revision,
-    bool host_restore) {
+    bool host_restore,
+    std::unique_ptr<PluginBankStateDocument> restored_bank, bool restore_playback_only) {
     if (onAudioThread()) {
         state_audio_reject_count_.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -1434,6 +1573,7 @@ bool MgstcAudioProcessor::commitPluginState(
     std::lock_guard<std::mutex> producer_lock(state_commit_mu_);
     if (expected_restore_revision && *expected_restore_revision != editorStateRestoreRevision())
         return false;
+    if (restore_playback_only && !editor_runtime_program_temporary_) return true;
     static_cast<void>(mgstc::engine::enforceOpllRegisterAutoExclusivity(
         document.sound));
     document.sound.playback_tempo = std::clamp(
@@ -1451,11 +1591,68 @@ bool MgstcAudioProcessor::commitPluginState(
     const bool preserve_conflicted_state = retain_conflicted_authoring && authoring_issue
         && mgstc::engine::mgsCompositeHasOnlyRepairableAuthoringIssues(document.sound);
     if (authoring_issue && !preserve_conflicted_state) return false;
-    // Preserve an older authored State and its unfinished repairs, not an
-    // invalid audible program. Valid documents cannot newly opt into this
-    // exception through ordinary editing; export/save remain strict.
+    if (!restored_bank && (host_restore || mode == CommitMode::Initial)) {
+        restored_bank = std::make_unique<PluginBankStateDocument>(migratePluginStateDocument(document));
+    }
+    auto& bank = restored_bank ? restored_bank->bank : bank_state_->bank;
+    mgstc::engine::BankEntry replacement;
+    std::optional<mgstc::engine::BankProgram> empty_reservation;
+    if (!restored_bank && !restore_playback_only) {
+        const auto& current = bank.entries[bank.editing];
+        const bool blank_draft = document.sound.editor_empty_program
+            && document.sound.layers.empty() && document.sound.embedded_timbres.empty()
+            && document.sound.name.empty() && document.sound.memo.empty()
+            && document.sound.tags.empty() && !document.sound.favorite
+            && document.sound.playback_tempo == mgstc::engine::kMgscDefaultTempo;
+        if (blank_draft && !current) return true;
+        if (blank_draft) {
+            empty_reservation = *current;
+            if (!replaceEditedSound(*empty_reservation, document.sound)) return false;
+        } else if (current || empty_editor_reservation_) {
+            replacement = current ? *current : *empty_editor_reservation_;
+            if (!replaceEditedSound(*replacement, document.sound)) return false;
+        } else {
+            replacement = mgstc::engine::BankProgram::fromSound(document.sound, document.library_id);
+        }
+    }
+    if (restored_bank) {
+        for (const auto& entry : bank.entries) {
+            if (entry && mgstc::engine::mgsCompositeAuthoringIssue(entry->sound)
+                && !mgstc::engine::mgsCompositeHasOnlyRepairableAuthoringIssues(entry->sound)) return false;
+        }
+    }
+    auto warning = preserve_conflicted_state
+        ? "作者データに未解決の出力制約があります。修正するまでこの音色の発音・保存・MGSC出力を停止します。 "
+            + *authoring_issue
+        : std::string{};
+    if (!restored_bank && !restore_playback_only && bank.editing != bank.playing) {
+        if (voice_capacity)
+            *voice_capacity = mgstc::engine::compositeVoiceCapacity(
+                mgstc::engine::audibleLayerCounts(document.sound));
+        std::lock_guard<std::mutex> lock(state_mu_);
+        bank.entries[bank.editing] = std::move(replacement);
+        empty_editor_reservation_ = std::move(empty_reservation);
+        authoring_conflict_warning_ = std::move(warning);
+        authoring_conflict_blocked_.store(preserve_conflicted_state, std::memory_order_release);
+        return true;
+    }
+
+    const auto& playing = bank.entries[bank.playing];
+    const bool use_bank_playing = restored_bank || restore_playback_only;
+    const bool silent_playing_conflict = use_bank_playing
+        ? playing && mgstc::engine::mgsCompositeHasOnlyRepairableAuthoringIssues(playing->sound)
+        : preserve_conflicted_state;
+    std::string playback_warning;
+    if (silent_playing_conflict && bank.playing != bank.editing && playing) {
+        if (const auto issue = mgstc::engine::mgsCompositeAuthoringIssue(playing->sound)) {
+            playback_warning = "演奏番地 " + std::to_string(bank.playing + 1)
+                + " の発音を停止しています。 " + *issue;
+        }
+    }
     const mgstc::engine::CompositeTimbre silent_program;
-    const auto& playback_sound = preserve_conflicted_state ? silent_program : document.sound;
+    const auto& playback_sound = use_bank_playing
+        ? (playing && !silent_playing_conflict ? playing->sound : silent_program)
+        : (silent_playing_conflict ? silent_program : document.sound);
 
     auto edit = engine_.beginProgramEdit();
     if (!edit.valid()) {
@@ -1481,60 +1678,44 @@ bool MgstcAudioProcessor::commitPluginState(
         return false;
     }
 
-    const auto slot = pickPlanSlot();
-    plan_slots_[slot] = plan;
-
-    PluginStateDocument previous = copyPluginState();
-    std::string previous_authoring_warning;
-    {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        previous_authoring_warning = authoring_conflict_warning_;
-        sound_ = document.sound;
-        editor_ = document.editor;
-        library_id_ = document.library_id;
-        authoring_conflict_warning_ = preserve_conflicted_state
-            ? "作者データに未解決の出力制約があります。修正するまで発音・保存・MGSC出力を停止します。 "
-                + *authoring_issue
-            : std::string{};
-    }
-    if (!engine_.submitProgram(edit)) {
+    const auto silence = next_silence_epoch_ + (silent_playing_conflict ? 1 : 0);
+    const auto next_volume = restored_bank
+        ? static_cast<int>(restored_bank->master_volume_percent) : editorMasterVolumePercent();
+    const auto slot = queuePlaybackPlan(
+        edit, std::move(plan), silence, next_volume, silent_playing_conflict);
+    if (slot == 0xff) {
         static_cast<void>(engine_.discardProgramEdit(edit));
-        std::lock_guard<std::mutex> lock(state_mu_);
-        sound_ = std::move(previous.sound);
-        editor_ = previous.editor;
-        library_id_ = previous.library_id;
-        authoring_conflict_warning_ = std::move(previous_authoring_warning);
         return false;
     }
 
     pcm_preview_.stop();
-
-    if (mode == CommitMode::Offline) {
-        std::array<float, 64> drain{};
-        engine_.drainPendingCommands(drain, 32, true);
+    next_silence_epoch_ = silence;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (restored_bank) {
+            bank_state_ = std::move(restored_bank);
+            if (host_restore || mode == CommitMode::Initial) empty_editor_reservation_.reset();
+        } else if (!restore_playback_only) {
+            bank.entries[bank.editing] = std::move(replacement);
+            empty_editor_reservation_ = std::move(empty_reservation);
+        }
+        playback_authoring_warning_ = std::move(playback_warning);
+        if (!restore_playback_only) {
+            authoring_conflict_warning_ = std::move(warning);
+            authoring_conflict_blocked_.store(preserve_conflicted_state, std::memory_order_release);
+        }
+        if (next_volume != editorMasterVolumePercent()) ++editor_master_volume_revision_;
+        master_target_.store((publication_epoch_ << 7U) | next_volume, std::memory_order_release);
+        if (host_restore) state_restore_revision_.fetch_add(1, std::memory_order_release);
     }
-
-    if (preserve_conflicted_state) ++next_silence_epoch_;
-    plan_silence_epochs_[slot] = next_silence_epoch_;
-    published_plan_.store(slot, std::memory_order_release);
-    authoring_conflict_blocked_.store(preserve_conflicted_state, std::memory_order_release);
+    publishPlaybackPlan(slot);
     program_ready_.store(true, std::memory_order_release);
     editor_runtime_program_temporary_ = false;
-    const int next_volume = std::clamp(
-        static_cast<int>(document.master_volume_percent), 0, 100);
-    if (next_volume
-        != editor_master_volume_percent_.load(std::memory_order_relaxed)) {
-        editorSetMasterVolumePercent(next_volume);
-    }
     if (mode != CommitMode::Live) {
+        applyCommittedPlaybackPlan();
         master_volume_gain_ = static_cast<float>(next_volume) / 100.0F;
-        applied_plan_ = slot;
-        acknowledged_plan_.store(slot, std::memory_order_release);
-        const auto capacity = plan_slots_[slot].voice_capacity;
-        voices_.setActiveChannelCount(capacity == 0 ? 1 : capacity);
         voices_.setPolyphonic(true);
     }
-    if (host_restore) state_restore_revision_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1595,25 +1776,16 @@ bool MgstcAudioProcessor::previewEditorComposite(
         return false;
     }
     voice_capacity = plan.voice_capacity;
-    const auto slot = pickPlanSlot();
-    plan_slots_[slot] = plan;
-    if (!engine_.submitProgram(edit)) {
+    const auto slot = queuePlaybackPlan(edit, std::move(plan), next_silence_epoch_, editorMasterVolumePercent());
+    if (slot == 0xff) {
         static_cast<void>(engine_.discardProgramEdit(edit));
         return false;
     }
-    if (!host_prepared_.load(std::memory_order_acquire)) {
-        std::array<float, 64> drain{};
-        engine_.drainPendingCommands(drain, 32, true);
-    }
-    plan_silence_epochs_[slot] = next_silence_epoch_;
-    published_plan_.store(slot, std::memory_order_release);
+    publishPlaybackPlan(slot);
     program_ready_.store(true, std::memory_order_release);
     editor_runtime_program_temporary_ = true;
     if (!host_prepared_.load(std::memory_order_acquire)) {
-        applied_plan_ = slot;
-        acknowledged_plan_.store(slot, std::memory_order_release);
-        voices_.setActiveChannelCount(
-            plan.voice_capacity == 0 ? 1 : plan.voice_capacity);
+        applyCommittedPlaybackPlan();
         voices_.setPolyphonic(polyphonic);
     }
     return true;
@@ -1638,6 +1810,7 @@ bool MgstcAudioProcessor::editorSubmitEngine(
     }
     if (!host_prepared_.load(std::memory_order_acquire)) {
         std::array<float, 64> drain{};
+        applyCommittedPlaybackPlan();
         engine_.drainPendingCommands(drain, 32, true);
     }
     return true;
@@ -1673,6 +1846,9 @@ void MgstcAudioProcessor::editorFlushPending() {
         || host_prepared_.load(std::memory_order_acquire)) {
         return;
     }
+    std::lock_guard<std::mutex> lock(state_commit_mu_);
+    if (host_prepared_.load(std::memory_order_acquire)) return;
+    applyCommittedPlaybackPlan();
     std::array<float, 256> drain{};
     engine_.drainPendingCommands(drain, 250, true);
 }
@@ -1723,18 +1899,20 @@ void MgstcAudioProcessor::editorSetMasterVolumePercent(int percent) {
     if (onAudioThread()) {
         return;
     }
-    editor_master_volume_percent_.store(
-        std::clamp(percent, 0, 100), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> producer_lock(state_commit_mu_);
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    master_target_.store((publication_epoch_ << 7U)
+        | std::clamp(percent, 0, 100), std::memory_order_release);
     ++editor_master_volume_revision_;
 }
 
 int MgstcAudioProcessor::editorMasterVolumePercent() const noexcept {
-    return editor_master_volume_percent_.load(std::memory_order_relaxed);
+    return static_cast<int>(master_target_.load(std::memory_order_acquire) & 127U);
 }
 
 std::uint64_t MgstcAudioProcessor::editorMasterVolumeRevision()
     const noexcept {
-    return editor_master_volume_revision_;
+    return editor_master_volume_revision_.load(std::memory_order_relaxed);
 }
 
 void MgstcAudioProcessor::editorPublishSharedScc(
@@ -1785,11 +1963,10 @@ bool MgstcAudioProcessor::editorRestoreCommittedProgram() {
         return !editor_runtime_program_temporary_;
     }
     const auto revision = editorStateRestoreRevision();
-    auto document = copyPluginState();
     const auto mode = host_prepared_.load(std::memory_order_acquire)
         ? CommitMode::Live
         : CommitMode::Offline;
-    return commitPluginState(std::move(document), mode, true, nullptr, revision);
+    return commitPluginState({}, mode, true, nullptr, revision, false, {}, true);
 }
 
 const mgstc::engine::SccWaveform&
@@ -1897,11 +2074,13 @@ void MgstcAudioProcessor::editorPopulateOutputSnapshot(
     snapshot.hardware_settings = {settings.host, settings.port, settings.unit_no,
         settings.scc_plus, settings.waveform_monitor};
     snapshot.opll_keyoff_silence_seconds = opll_keyoff_silence_seconds_.load(std::memory_order_relaxed);
+    std::unique_lock state_lock(state_mu_, std::try_to_lock);
+    if (state_lock.owns_lock() && !playback_authoring_warning_.empty())
+        snapshot.output_status += " / " + playback_authoring_warning_;
     if (authoring_conflict_blocked_.load(std::memory_order_acquire)) {
-        std::unique_lock state_lock(state_mu_, std::try_to_lock);
         snapshot.output_status += " / ";
         snapshot.output_status += state_lock.owns_lock() && !authoring_conflict_warning_.empty()
-            ? authoring_conflict_warning_ : "作者データの出力制約を修正するまで発音を停止します。";
+            ? authoring_conflict_warning_ : "作者データに未解決の出力制約があります。";
     }
 }
 

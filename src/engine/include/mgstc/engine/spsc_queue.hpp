@@ -34,9 +34,14 @@ public:
     }
 
     [[nodiscard]] bool tryPop(T& value) noexcept {
+        return tryPopIf(value, [](const T&) noexcept { return true; });
+    }
+
+    template <typename Predicate>
+    [[nodiscard]] bool tryPopIf(T& value, Predicate eligible) noexcept {
         const auto read = read_index_.load(std::memory_order_relaxed);
         const auto write = write_index_.load(std::memory_order_acquire);
-        if (read == write) {
+        if (read == write || !eligible(storage_[read % Capacity])) {
             return false;
         }
         value = storage_[read % Capacity];

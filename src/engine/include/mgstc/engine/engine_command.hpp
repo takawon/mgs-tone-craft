@@ -27,6 +27,7 @@ struct EngineCommand {
     std::uint8_t program_slot{0xFF};
     std::uint32_t scope_track_mask{};
     std::uint64_t output_note_token{};
+    std::uint64_t publication_epoch{};
 
     [[nodiscard]] static EngineCommand noteOn(
         std::uint8_t track,

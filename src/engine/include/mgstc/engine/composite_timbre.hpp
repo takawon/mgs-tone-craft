@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "mgstc/engine/pitch_sweep.hpp"
@@ -577,8 +578,21 @@ struct CompositeTimbre {
     bool scc_morph_materialized{};
     std::optional<OriginalTimbreAllocationStarts> original_timbre_allocation_starts;
 
-    friend bool operator==(const CompositeTimbre&, const CompositeTimbre&)
-        = default;
+    // VST3 editor transport only. Sound, database and clipboard payloads
+    // omit this field. Zero denotes a newly inserted editor layer.
+    std::optional<std::vector<std::uint64_t>> editor_layer_ids;
+    bool editor_empty_program{};
+
+private:
+    auto soundFields() const {
+        return std::tie(format_version, name, tags, memo, favorite, playback_tempo,
+            layers, embedded_timbres, scc_morph_bank_base, scc_morph_algorithm_version,
+            scc_morph_materialized, original_timbre_allocation_starts);
+    }
+
+    friend bool operator==(const CompositeTimbre& left, const CompositeTimbre& right) {
+        return left.soundFields() == right.soundFields();
+    }
 };
 
 struct CompositeValidation {

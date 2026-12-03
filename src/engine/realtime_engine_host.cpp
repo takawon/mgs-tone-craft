@@ -273,7 +273,8 @@ ProgramEdit RealtimeEngineHost::beginProgramEdit() {
 
 bool RealtimeEngineHost::submitProgram(
     ProgramEdit& edit,
-    ProgramAudition audition) noexcept {
+    ProgramAudition audition,
+    std::uint64_t publication_epoch) noexcept {
     NotePitch pitch{};
     if (!edit.valid()
         || edit.slot >= kProgramSlotCount
@@ -297,6 +298,7 @@ bool RealtimeEngineHost::submitProgram(
         audition.retrigger,
         audition.track,
         audition.midi_note);
+    command.publication_epoch = publication_epoch;
     if (audition.retrigger) command.output_note_token = mamidi_->captureNoteToken();
     if (!commands_.tryPush(command)) {
         slot.state.store(
@@ -872,7 +874,10 @@ void RealtimeEngineHost::drainPendingCommands(
             // complete RPC timeout. Leave commands queued instead of spinning
             // the caller/UI until that external operation finishes.
             if (outputSwitchPending()) return;
+            const auto before = pendingCommandCount();
             servicePendingControlCommands();
+            // A paired plugin program may still be awaiting its plan.
+            if (pendingCommandCount() >= before) return;
         }
         return;
     }
@@ -924,7 +929,9 @@ void RealtimeEngineHost::discardStuckProgramEdits() noexcept {
 
 void RealtimeEngineHost::applyPendingCommands() noexcept {
     EngineCommand command{};
-    while (commands_.tryPop(command)) {
+    while (commands_.tryPopIf(command, [this](const EngineCommand& next) noexcept {
+        return next.publication_epoch <= allowed_publication_epoch_;
+    })) {
         switch (command.type) {
         case EngineCommandType::SetScopeSelection:
             scope_ui_context_ = command.generation;
@@ -981,6 +988,15 @@ void RealtimeEngineHost::servicePendingControlCommands() noexcept {
     if (!access) return;
     applyRealtimePolicy(programs_[active_program_].engine);
     applyPendingCommands();
+}
+
+bool RealtimeEngineHost::servicePublishedProgram(std::uint64_t epoch) noexcept {
+    RealtimeAccess access(*this);
+    if (!access) return false;
+    allowed_publication_epoch_ = std::max(allowed_publication_epoch_, epoch);
+    applyRealtimePolicy(programs_[active_program_].engine);
+    applyPendingCommands();
+    return true;
 }
 
 bool RealtimeEngineHost::realtimeNoteOn(

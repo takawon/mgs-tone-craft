@@ -78,7 +78,8 @@ public:
     [[nodiscard]] ProgramEdit beginProgramEdit();
     [[nodiscard]] bool submitProgram(
         ProgramEdit& edit,
-        ProgramAudition audition = {}) noexcept;
+        ProgramAudition audition = {},
+        std::uint64_t publication_epoch = 0) noexcept;
     [[nodiscard]] bool discardProgramEdit(
         ProgramEdit& edit) noexcept;
 
@@ -180,6 +181,9 @@ public:
     // DAW MIDI must not be pushed into that queue; use the realtime note
     // APIs below and then renderAudio().
     void servicePendingControlCommands() noexcept;
+    // Commands tagged by the plugin may activate only after its paired plan
+    // has been acquired by the single consumer.
+    [[nodiscard]] bool servicePublishedProgram(std::uint64_t epoch) noexcept;
 
     // Audio thread only. Renders the active program. Does not touch the
     // control SPSC.
@@ -292,6 +296,7 @@ private:
     };
 
     SpscQueue<EngineCommand, kCommandCapacity> commands_{};
+    std::uint64_t allowed_publication_epoch_{}; // guarded by RealtimeAccess
     SpscQueue<EngineNotice, kNoticeCapacity> notices_{};
     std::unique_ptr<SpscQueue<OpllScopeFrame, kOpllScopeCapacity>>
         opll_scope_frames_;

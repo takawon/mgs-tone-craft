@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -72,6 +73,19 @@ public:
 
     // Message thread. The editor is not the state authority.
     [[nodiscard]] PluginStateDocument copyPluginState() const;
+    [[nodiscard]] std::unique_ptr<PluginBankStateDocument> copyPluginBankState() const;
+    [[nodiscard]] std::pair<bool, std::vector<std::uint64_t>> copyEditingIdentity() const;
+    enum class StateNoticeKind : std::uint8_t { MissingData, Rejected, Partial, SaveFailed, Count };
+    struct StateNotice {
+        StateNoticeKind kind{};
+        std::uint64_t generation{};
+        std::uint64_t count{};
+        BankAddresses missing;
+        PluginStateStatus restore_status{PluginStateStatus::InvalidContent};
+    };
+    [[nodiscard]] std::optional<StateNotice> pendingStateNotice() const;
+    void acknowledgeStateNotice(StateNoticeKind kind, std::uint64_t generation);
+
     [[nodiscard]] bool replacePluginState(PluginStateDocument document);
     void setEditorStateRestoredCallback(std::function<void()> callback) {
         editor_state_restored_ = std::move(callback);
@@ -182,7 +196,12 @@ private:
     void serviceOpllKeyoffSilence() noexcept;
     void armOpllKeyoffSilence(std::uint8_t track,
         std::optional<std::uint64_t> restore_revision = {}) noexcept;
+    void publishStateNotice(StateNoticeKind kind, BankAddresses missing = {},
+                            PluginStateStatus restore_status = PluginStateStatus::InvalidContent);
     void notifyEditorStateRestored();
+    mutable std::mutex state_notice_mu_;
+    std::array<StateNotice, static_cast<std::size_t>(StateNoticeKind::Count)> state_notices_{};
+    std::uint64_t state_notice_generation_{};
     void handleAsyncUpdate() override;
     std::function<void()> editor_state_restored_;
     std::atomic<std::uint64_t> state_restore_revision_{0};
@@ -297,7 +316,8 @@ private:
         bool polyphonic = true,
         std::uint8_t* voice_capacity = nullptr,
         std::optional<std::uint64_t> expected_restore_revision = {},
-        bool host_restore = false);
+        bool host_restore = false,
+        std::unique_ptr<PluginBankStateDocument> restored_bank = {}, bool restore_playback_only = false);
     [[nodiscard]] bool editorSubmitEngine(
         const mgstc::engine::EngineCommand& command,
         std::optional<std::uint64_t> expected_restore_revision = {});
@@ -305,6 +325,10 @@ private:
     [[nodiscard]] const mgstc::engine::CompositePlaybackPlan&
     activePlan() const noexcept;
     [[nodiscard]] std::uint8_t pickPlanSlot() const noexcept;
+    [[nodiscard]] std::uint8_t queuePlaybackPlan(
+        mgstc::engine::ProgramEdit& edit, mgstc::engine::CompositePlaybackPlan plan,
+        std::uint64_t silence_epoch, int master_percent, bool mute_for_repair = false);
+    void publishPlaybackPlan(std::uint8_t index) noexcept;
     void poseAsAudioThreadForTest() noexcept;
     void clearAudioThreadForTest() noexcept;
     [[nodiscard]] bool hostIsEngineRate() const noexcept;
@@ -331,17 +355,24 @@ private:
     std::array<std::uint64_t, 3> plan_silence_epochs_{};
     std::uint64_t next_silence_epoch_{}; // state_commit_mu_ producer only
     std::uint64_t applied_silence_epoch_{}; // Audio consumer only
-    std::atomic<std::uint8_t> published_plan_{0};
-    std::atomic<std::uint8_t> acknowledged_plan_{0};
+    // Low two bits select the publication. Bits 2–4 pin slots held by Audio.
+    std::atomic<std::uint8_t> plan_publication_{4};
+    std::array<std::uint64_t, 3> plan_epochs_{};
+    std::array<int, 3> plan_master_percent_{100, 100, 100};
+    std::array<bool, 3> plan_authoring_mutes_{};
+    bool applied_authoring_mute_{}; // Audio consumer only.
+    std::uint64_t publication_epoch_{};
     std::uint8_t applied_plan_{0};
     mutable std::mutex state_mu_{};
-    mgstc::engine::CompositeTimbre sound_{};
+    std::unique_ptr<PluginBankStateDocument> bank_state_{std::make_unique<PluginBankStateDocument>()};
+    // Retain the identity of an initial draft undone back to an Empty slot.
+    // This working-history state is excluded from plugin serialization.
+    std::optional<mgstc::engine::BankProgram> empty_editor_reservation_;
     // DAW State retains the authored document; only its derived program is
     // silent while an acknowledged command conflict remains unresolved.
     std::string authoring_conflict_warning_;
+    std::string playback_authoring_warning_;
     std::atomic<bool> authoring_conflict_blocked_{false};
-    PluginEditorState editor_{};
-    std::uint64_t library_id_{0};
     std::atomic<std::uint64_t> audio_thread_token_{0};
     std::atomic<std::uint64_t> state_compile_count_{0};
     std::atomic<std::uint64_t> state_audio_reject_count_{0};
@@ -385,9 +416,11 @@ private:
 
     bool editor_shared_program_active_{false};
     std::atomic<bool> editor_runtime_program_temporary_{false};
-    std::atomic<int> editor_master_volume_percent_{100};
+    // Epoch of the earliest playback plan that may use this target, then percent.
+    std::atomic<std::uint64_t> master_target_{100};
+    int applied_master_percent_{100};
     float master_volume_gain_{1.0F};
-    std::uint64_t editor_master_volume_revision_{1};
+    std::atomic<std::uint64_t> editor_master_volume_revision_{1};
     mgstc::engine::SccWaveform editor_shared_scc_{};
     std::uint64_t editor_shared_scc_revision_{1};
     mgstc::engine::OpllPatchParameters editor_shared_opll_{};

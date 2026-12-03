@@ -23,3 +23,14 @@
         return "Invalid status text (UTF-8 required)";
     return juce::String::fromUTF8(text.data(), static_cast<int>(text.size()));
 }
+
+// Old host state can contain raw metadata. Substitute only at the display
+// boundary so that reopening an editor does not rewrite the saved bytes.
+[[nodiscard]] inline juce::String authorTextFromUtf8(std::string_view text) {
+    if (text.empty()) return {};
+    if (text.find(char{}) != std::string_view::npos
+        || text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || !juce::CharPointer_UTF8::isValidString(text.data(), static_cast<int>(text.size())))
+        return juce::String::fromUTF8("\xef\xbf\xbd");
+    return juce::String::fromUTF8(text.data(), static_cast<int>(text.size()));
+}

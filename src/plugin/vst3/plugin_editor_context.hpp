@@ -231,6 +231,7 @@ private:
             const auto revision = self_.restore_tracking_
                 ? std::optional<std::uint64_t>(self_.acknowledged_restore_revision_)
                 : std::nullopt;
+
             result.ok = request.temporary
                 ? self_.processor_.previewEditorComposite(
                     *request.timbre, request.polyphonic, capacity, revision,
@@ -238,6 +239,11 @@ private:
                 : self_.processor_.replaceEditorComposite(
                     *request.timbre, request.polyphonic, capacity, revision);
             result.voice_capacity = capacity;
+            if (result.ok && !request.temporary) {
+                auto [empty, ids] = self_.processor_.copyEditingIdentity();
+                result.accepted_layer_ids = std::move(ids);
+                result.accepted_empty_program = empty;
+            }
             return result;
         }
 
