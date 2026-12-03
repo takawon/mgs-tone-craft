@@ -138,18 +138,21 @@ class EnvelopeReferenceTests(unittest.TestCase):
             + [0],
         )
 
-    def test_count_255_ramp_uses_eight_bit_accumulator_wrap(self):
+    def test_count_255_ramp_reaches_target_without_wrap(self):
         state = EnvelopeState(bytes([0x0C, 0x20, 0xFF]))
+        final_volumes = []
         for _ in range(257):
-            state.tick()
-        self.assertEqual(state.volume, 12)
-        self.assertTrue(
-            all(
-                event.args[0] == 12
-                for event in state.events
-                if event.kind == "volume"
-            )
-        )
+            events = state.tick()
+            volumes = [
+                event.args[0] for event in events if event.kind == "volume"
+            ]
+            self.assertTrue(volumes)
+            final_volumes.append(volumes[-1])
+        self.assertEqual(state.volume, 0)
+        self.assertEqual(final_volumes[0], 12)
+        self.assertEqual(final_volumes[1], 12)
+        for step in range(1, 256):
+            self.assertEqual(final_volumes[step + 1], 12 - (step * 12) // 255)
 
     def test_zero_count_ramp_consumes_its_execution_tick(self):
         state = EnvelopeState(bytes([0x0C, 0x20, 0x00, 0x00]))
@@ -217,8 +220,8 @@ class EnvelopeReferenceTests(unittest.TestCase):
                     )
                 self.assertEqual(actual, expected)
 
-    def test_ramp_step_widths_follow_eight_bit_remainder_pattern(self):
-        def widths(start, target, count, ticks):
+    def test_ramp_step_widths_follow_integer_remainder_pattern(self):
+        def collect(start, target, count, ticks):
             state = EnvelopeState(bytes((start, 0x20 | target, count)))
             values = []
             for _ in range(ticks):
@@ -230,6 +233,10 @@ class EnvelopeReferenceTests(unittest.TestCase):
                         if event.kind == "volume"
                     ][-1]
                 )
+            return values
+
+        def widths(start, target, count, ticks):
+            values = collect(start, target, count, ticks)
             runs = []
             begin = 0
             for index in range(1, len(values) + 1):
@@ -254,21 +261,66 @@ class EnvelopeReferenceTests(unittest.TestCase):
             ([2, 1, 1, 1, 1, 1], 12),
         )
 
-        # C=241 still completes. C=242 wraps and stalls at 2 with a doubled
-        # plateau. C=254 stalls at 8. C=255 completes in 17-tick steps.
-        self.assertEqual(widths(15, 0, 241, 243)[1], 0)
-        wrap_242, final_242 = widths(15, 0, 242, 244)
-        self.assertEqual(final_242, 2)
-        self.assertIn(34, wrap_242)
-        wrap_254, final_254 = widths(15, 0, 254, 256)
-        self.assertEqual(final_254, 8)
-        self.assertEqual(wrap_254[0], 18)
-        self.assertTrue(all(width in (18, 34) for width in wrap_254))
+        # Representative counts including 239, raw 240, 241, 242, 254, 255
+        # and differences D = 0, 1, 12, 15 in rising, falling, and flat ramps.
+        for count in (1, 5, 50, 100, 239, 240, 241, 242, 254, 255):
+            for start, target in (
+                (0, 0),
+                (12, 12),
+                (15, 15),
+                (0, 1),
+                (1, 0),
+                (0, 12),
+                (12, 0),
+                (0, 15),
+                (15, 0),
+                (3, 15),
+                (15, 3),
+            ):
+                with self.subTest(start=start, target=target, count=count):
+                    values = collect(start, target, count, count + 2)
+                    diff = abs(target - start)
+                    direction = 1 if target >= start else -1
+                    self.assertEqual(values[0], start)
+                    self.assertEqual(values[1], start)
+                    self.assertEqual(values[-1], target)
+                    for step in range(1, count + 1):
+                        expected = start + direction * ((step * diff) // count)
+                        self.assertEqual(values[step + 1], expected)
+                        self.assertTrue(0 <= values[step + 1] <= 15)
+                    if 0 < diff < count:
+                        # Exclude tick 0/1 start hold and final terminal hold
+                        # when checking interior Bresenham step widths.
+                        update_values = values[2 : count + 2]
+                        runs = []
+                        begin = 0
+                        for idx in range(1, len(update_values) + 1):
+                            if (
+                                idx < len(update_values)
+                                and update_values[idx] == update_values[begin]
+                            ):
+                                continue
+                            runs.append(idx - begin)
+                            begin = idx
+                        low = count // diff
+                        high = (count + diff - 1) // diff
+                        for width in runs[1:-1]:
+                            self.assertIn(width, (low, high))
+
+        # Specifically verify D=15, C=254 reaches target without 34-tick stall.
+        runs_254, final_254 = widths(15, 0, 254, 256)
+        self.assertEqual(final_254, 0)
+        self.assertNotIn(34, runs_254)
+        self.assertTrue(all(width in (16, 17) for width in runs_254[1:-1]))
+
+        # Verify EC-018 (f.0=242), EC-019 (c.0=254), and f.0=255 all reach 0.
+        runs_242, final_242 = widths(15, 0, 242, 244)
+        self.assertEqual(final_242, 0)
+        self.assertNotIn(34, runs_242)
+        self.assertEqual(widths(12, 0, 254, 256)[1], 0)
         widths_255, final_255 = widths(15, 0, 255, 257)
         self.assertEqual(final_255, 0)
         self.assertEqual(widths_255[1:-1], [17] * 14)
-        self.assertEqual(widths(12, 0, 254, 256), ([256], 12))
-        self.assertEqual(widths(12, 0, 255, 257), ([257], 12))
 
     def test_loop_has_no_implicit_wait(self):
         state = EnvelopeState(bytes([0x40, 0x0F, 0x60]))

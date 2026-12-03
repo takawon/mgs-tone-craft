@@ -50,9 +50,7 @@ class EnvelopeState:
 
         if self.wait:
             if self.ramp_total:
-                numerator = (
-                    self.ramp_remainder + self.ramp_magnitude
-                ) & 0xFF
+                numerator = self.ramp_remainder + self.ramp_magnitude
                 quotient, self.ramp_remainder = divmod(
                     numerator, self.ramp_total
                 )

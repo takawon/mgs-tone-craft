@@ -435,18 +435,25 @@ void testFToZeroOver100MatchesObservedDriverTicks() {
     REQUIRE_EQ(actual, expected);
 }
 
-void testCount255RampUsesEightBitAccumulatorWrap() {
+void testCount255RampReachesTargetWithoutWrap() {
     SequenceEnvelopeRuntime runtime({0x0C, 0x20, 0xFF});
     EventBuffer buffer(16);
+    std::vector<std::int32_t> final_volumes;
+    final_volumes.reserve(257);
     for (int index = 0; index < 257; ++index) {
         const auto events = tick(runtime, buffer);
         REQUIRE_EQ(events.empty(), false);
         for (const auto& event : events) {
             REQUIRE_EQ(event.kind, MeaningEventKind::Volume);
-            REQUIRE_EQ(event.arg0, 12);
         }
+        final_volumes.push_back(events.back().arg0);
     }
-    REQUIRE_EQ(runtime.volume(), 12);
+    REQUIRE_EQ(runtime.volume(), 0);
+    REQUIRE_EQ(final_volumes[0], 12);
+    REQUIRE_EQ(final_volumes[1], 12);
+    for (int step = 1; step <= 255; ++step) {
+        REQUIRE_EQ(final_volumes[static_cast<std::size_t>(step + 1)], 12 - (step * 12) / 255);
+    }
 }
 
 void testZeroCountRampConsumesItsExecutionTick() {
@@ -508,7 +515,7 @@ void testObservedDuration50And5RampTicks() {
     }
 }
 
-void testRampStepWidthsFollowEightBitRemainderPattern() {
+void testRampStepWidthsFollowIntegerRemainderPattern() {
     const auto expand = [](std::initializer_list<std::pair<int, int>> runs) {
         std::vector<std::int32_t> values;
         for (const auto [volume, count] : runs) {
@@ -519,12 +526,25 @@ void testRampStepWidthsFollowEightBitRemainderPattern() {
     const auto collect = [](SequenceEnvelopeRuntime runtime, int ticks) {
         EventBuffer buffer(16);
         std::vector<std::int32_t> actual;
+        actual.reserve(static_cast<std::size_t>(ticks));
         for (int index = 0; index < ticks; ++index) {
             const auto events = tick(runtime, buffer);
             REQUIRE_EQ(events.empty(), false);
             actual.push_back(events.back().arg0);
         }
         return actual;
+    };
+    const auto runWidths = [](const std::vector<std::int32_t>& values) {
+        std::vector<int> runs;
+        std::size_t begin = 0;
+        for (std::size_t index = 1; index <= values.size(); ++index) {
+            if (index < values.size() && values[index] == values[begin]) {
+                continue;
+            }
+            runs.push_back(static_cast<int>(index - begin));
+            begin = index;
+        }
+        return runs;
     };
 
     const auto rising = collect(SequenceEnvelopeRuntime({0x00, 0x2F, 50}), 52);
@@ -548,20 +568,70 @@ void testRampStepWidthsFollowEightBitRemainderPattern() {
         collect(SequenceEnvelopeRuntime({0x00, 0x2C, 5}), 7),
         (std::vector<std::int32_t>{0, 0, 2, 4, 7, 9, 12}));
 
-    const auto wrap_242 =
-        collect(SequenceEnvelopeRuntime({0x0F, 0x20, 242}), 244);
-    REQUIRE_EQ(wrap_242.back(), 2);
-    REQUIRE_EQ(
-        collect(SequenceEnvelopeRuntime({0x0F, 0x20, 0xFF}), 257).back(),
-        0);
-    REQUIRE_EQ(
-        collect(SequenceEnvelopeRuntime({0x0F, 0x20, 254}), 256).back(),
-        8);
-    const auto c254 =
-        collect(SequenceEnvelopeRuntime({0x0C, 0x20, 254}), 256);
-    REQUIRE_EQ(c254.size(), static_cast<std::size_t>(256));
-    for (const auto value : c254) {
-        REQUIRE_EQ(value, 12);
+    // Verify representative counts (including 239, raw 240, 241, 242, 254, 255)
+    // and differences (0, 1, 12, 15) in rising, falling, and flat ramps.
+    const int counts[] = {1, 5, 50, 100, 239, 240, 241, 242, 254, 255};
+    const std::pair<std::uint8_t, std::uint8_t> endpoints[] = {
+        {0, 0}, {12, 12}, {15, 15},
+        {0, 1}, {1, 0},
+        {0, 12}, {12, 0},
+        {0, 15}, {15, 0},
+        {3, 15}, {15, 3},
+    };
+    for (const int count : counts) {
+        for (const auto [start, target] : endpoints) {
+            const auto values = collect(
+                SequenceEnvelopeRuntime({
+                    start,
+                    static_cast<std::uint8_t>(0x20 | target),
+                    static_cast<std::uint8_t>(count),
+                }),
+                count + 2);
+            const int diff = std::abs(static_cast<int>(target) - static_cast<int>(start));
+            const int direction = target >= start ? 1 : -1;
+            REQUIRE_EQ(values[0], static_cast<std::int32_t>(start));
+            REQUIRE_EQ(values[1], static_cast<std::int32_t>(start));
+            REQUIRE_EQ(values.back(), static_cast<std::int32_t>(target));
+            for (int step = 1; step <= count; ++step) {
+                const int expected =
+                    static_cast<int>(start) + direction * ((step * diff) / count);
+                const auto v = values[static_cast<std::size_t>(step + 1)];
+                REQUIRE_EQ(v, expected);
+                REQUIRE_EQ(v >= 0 && v <= 15, true);
+            }
+            if (diff > 0 && diff < count) {
+                std::vector<std::int32_t> updates(
+                    values.begin() + 2,
+                    values.begin() + 2 + count);
+                const auto runs = runWidths(updates);
+                const int low = count / diff;
+                const int high = (count + diff - 1) / diff;
+                for (std::size_t idx = 1; idx + 1 < runs.size(); ++idx) {
+                    REQUIRE_EQ(runs[idx] == low || runs[idx] == high, true);
+                }
+            }
+        }
+    }
+
+    // D=15, C=254 must reach 0 without the old 34-tick wrap stall.
+    const auto f254 = collect(SequenceEnvelopeRuntime({0x0F, 0x20, 254}), 256);
+    REQUIRE_EQ(f254.back(), 0);
+    const auto f254_runs = runWidths(f254);
+    for (const int width : f254_runs) {
+        REQUIRE_EQ(width != 34, true);
+    }
+    for (std::size_t idx = 1; idx + 1 < f254_runs.size(); ++idx) {
+        REQUIRE_EQ(f254_runs[idx] == 16 || f254_runs[idx] == 17, true);
+    }
+
+    // Shared sampleAutomaticRampVolumes path (used by effective bar and detail-ON
+    // expansion) must agree with SequenceEnvelopeRuntime for long counts.
+    const auto sampled_c254 = mgstc::engine::sampleAutomaticRampVolumes(12, 0, 254, true);
+    REQUIRE_EQ(sampled_c254.size(), static_cast<std::size_t>(254));
+    const auto runtime_c254 = collect(SequenceEnvelopeRuntime({0x0C, 0x20, 254}), 256);
+    REQUIRE_EQ(runtime_c254.back(), 0);
+    for (std::size_t i = 0; i < sampled_c254.size(); ++i) {
+        REQUIRE_EQ(static_cast<std::int32_t>(sampled_c254[i]), runtime_c254[i]);
     }
 }
 
@@ -12406,10 +12476,10 @@ int main(int argc, char** argv) {
         {"RampUsesIntegerRemainderDistribution", testRampUsesIntegerRemainderDistribution},
         {"AutomaticVolumeOpcode", testAutomaticVolumeOpcode},
         {"FToZeroOver100MatchesObservedDriverTicks", testFToZeroOver100MatchesObservedDriverTicks},
-        {"Count255RampUsesEightBitAccumulatorWrap", testCount255RampUsesEightBitAccumulatorWrap},
+        {"Count255RampReachesTargetWithoutWrap", testCount255RampReachesTargetWithoutWrap},
         {"ZeroCountRampConsumesItsExecutionTick", testZeroCountRampConsumesItsExecutionTick},
         {"ObservedDuration50And5RampTicks", testObservedDuration50And5RampTicks},
-        {"RampStepWidthsFollowEightBitRemainderPattern", testRampStepWidthsFollowEightBitRemainderPattern},
+        {"RampStepWidthsFollowIntegerRemainderPattern", testRampStepWidthsFollowIntegerRemainderPattern},
         {"FrequencyDeltasAreSignedAndCumulativeEvents", testFrequencyDeltasAreSignedAndCumulativeEvents},
         {"NoWaitLoopHitsInstructionBudget", testNoWaitLoopHitsInstructionBudget},
         {"OneCountVolumeLoopHoldsWithoutBudgetFault",

@@ -108,7 +108,7 @@ SequenceError SequenceEnvelopeRuntime::processTick(
     display_started_ = true;
     if (wait_ != 0) {
         if (ramp_total_ != 0) {
-            const auto numerator = static_cast<std::uint8_t>(
+            const auto numerator = static_cast<std::uint16_t>(
                 ramp_remainder_ + ramp_magnitude_);
             const auto quotient = numerator / ramp_total_;
             ramp_remainder_ = static_cast<std::uint16_t>(
