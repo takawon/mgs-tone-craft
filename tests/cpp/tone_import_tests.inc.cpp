@@ -378,6 +378,13 @@ void testToneImportMmlTonesAndSelfContainedEnvelope() {
             std::array<std::uint8_t, 8>{8, 7, 6, 5, 4, 3, 2, 1}),
         20,
         {});
+    const auto explicit_source = opll_a + "@e0 = { f.0 }\n9 @12 @e0 c\n";
+    const std::vector<std::uint8_t> explicit_bytes(explicit_source.begin(), explicit_source.end());
+    const auto explicit_result = mgstc::engine::importTones(explicit_bytes, "mus");
+    const auto* explicit_fm = firstCompositeTimbre(explicit_result);
+    REQUIRE_EQ(explicit_fm != nullptr, true);
+    REQUIRE_EQ(explicit_fm->layers.front().base_timbre.has_value(), true);
+    REQUIRE_EQ(explicit_fm->layers.front().base_opll_rom.has_value(), false);
     std::string source = opll_a + opll_b + "@e0 = { @12.f @20.0 }\n9 @e0 c\n";
     std::vector<std::uint8_t> bytes(source.begin(), source.end());
     const auto result = mgstc::engine::importTones(bytes, "mus");
@@ -1499,7 +1506,75 @@ void testToneImportUsedEnvelopeWithoutPatchUsesDefault() {
     REQUIRE_EQ(opll_timbre != nullptr, true);
     REQUIRE_EQ(opll_timbre->layers.front().source, mgstc::engine::TimbreSource::Opll);
     REQUIRE_EQ(opll_timbre->layers.front().base_opll_rom.has_value(), true);
-    REQUIRE_EQ(*opll_timbre->layers.front().base_opll_rom, 0);
+    REQUIRE_EQ(*opll_timbre->layers.front().base_opll_rom, 2);
+    REQUIRE_EQ(opll.candidates.front().warnings.front().message.find("@2 Piano") != std::string::npos, true);
+    const std::string rt18 = "@r01 = { 1,0, 0,64,32,128,8,16}\n9 v15 @r1\n";
+    const std::vector<std::uint8_t> rt18_bytes(rt18.begin(), rt18.end());
+    const auto rt18_result = mgstc::engine::importTones(rt18_bytes, "mus");
+    REQUIRE_EQ(rt18_result.format, mgstc::engine::ToneImportFormat::MgsMml);
+    const auto* rt18_timbre = firstCompositeTimbre(rt18_result);
+    REQUIRE_EQ(rt18_timbre != nullptr, true);
+    REQUIRE_EQ(rt18_timbre->layers.front().base_opll_rom.has_value(), true);
+    REQUIRE_EQ(*rt18_timbre->layers.front().base_opll_rom, 2);
+    REQUIRE_EQ(rt18_result.candidates.front().warnings.size(), std::size_t{1});
+    REQUIRE_EQ(rt18_result.candidates.front().warnings.front().message.find("@2 Piano") != std::string::npos, true);
+    const std::string rate_source = "@r1 = { 1,0, 0,64,32,128,8,16 }\n9 @r1 c\n";
+    const std::vector<std::uint8_t> rate_bytes(rate_source.begin(), rate_source.end());
+    const auto rate = mgstc::engine::importTones(rate_bytes, "mus");
+    const auto* rate_timbre = firstCompositeTimbre(rate);
+    using mgstc::engine::detectToneImportFormat;
+    using mgstc::engine::ToneImportFormat;
+    REQUIRE_EQ(rate_bytes.size(), std::size_t{40});
+    REQUIRE_EQ(rate.format, ToneImportFormat::MgsMml);
+    REQUIRE_EQ(detectToneImportFormat(rate_bytes, ".MUS"), ToneImportFormat::MgsMml);
+    REQUIRE_EQ(detectToneImportFormat(rate_bytes, "sng"), ToneImportFormat::SccMusixxSng);
+    REQUIRE_EQ(detectToneImportFormat(rate_bytes, ""), ToneImportFormat::SccMusixxSng);
+    auto malformed = rate_bytes;
+    malformed.at(rate_source.find("64")) = 'x';
+    REQUIRE_EQ(detectToneImportFormat(malformed, "mus"), ToneImportFormat::SccMusixxSng);
+    REQUIRE_EQ(rate.candidates.size(), std::size_t{1});
+    REQUIRE_EQ(rate.candidates.front().warnings.size(), std::size_t{1});
+    REQUIRE_EQ(rate_timbre != nullptr, true);
+    REQUIRE_EQ(rate_timbre->layers.size(), std::size_t{1});
+    REQUIRE_EQ(rate_timbre->layers.front().base_opll_rom.has_value(), true);
+    REQUIRE_EQ(*rate_timbre->layers.front().base_opll_rom, 2);
+    REQUIRE_EQ(rate.candidates.front().warnings.front().message.find("@2 Piano") != std::string::npos, true);
+
+    const std::string undefined_source = "@e0 = { f }\n9 @15 @e0 c\n";
+    const std::vector<std::uint8_t> undefined_bytes(undefined_source.begin(), undefined_source.end());
+    const auto undefined = mgstc::engine::importTones(undefined_bytes, "mus");
+    REQUIRE_EQ(firstCompositeTimbre(undefined) == nullptr, true);
+    REQUIRE_EQ(undefined.errors.empty(), false);
+    REQUIRE_EQ(undefined.errors.front().find("undefined OPLL base tone") != std::string::npos, true);
+
+    // Keep the valid chip uses when only the OPLL reference is broken.
+    const auto check_shared = [](const auto& result, mgstc::engine::TimbreSource expected) {
+        REQUIRE_EQ(result.valid(), true);
+        const auto* timbre = firstCompositeTimbre(result);
+        REQUIRE_EQ(timbre != nullptr, true);
+        REQUIRE_EQ(timbre->layers.size(), std::size_t{1});
+        REQUIRE_EQ(timbre->layers.front().source, expected);
+        REQUIRE_EQ(result.candidates.front().warnings.size(), std::size_t{1});
+        REQUIRE_EQ(result.candidates.front().warnings.front().message.find(
+            "undefined OPLL base tone: 15") != std::string::npos, true);
+    };
+    const std::string shared_e = "@e0 = { f }\n1 @e0 c\n9 @15 @e0 c\n";
+    const std::string shared_r = "@r1 = { 1,0, 0,64,32,128,8,16 }\n4 @r1 c\n9 @15 @r1 c\n";
+    const auto read_mus = [](const std::string& source) {
+        const std::vector<std::uint8_t> bytes(source.begin(), source.end());
+        return mgstc::engine::importTones(bytes, "mus");
+    };
+    check_shared(read_mus(shared_e), mgstc::engine::TimbreSource::Psg);
+    check_shared(read_mus(shared_r), mgstc::engine::TimbreSource::Scc);
+    std::vector<std::uint8_t> shared_mgs{'M', 'G', 'S', '3', '\r', '\n', 0x1A};
+    const auto header = shared_mgs.size();
+    shared_mgs.resize(header + 0x28, 0);
+    shared_mgs[header + 4] = 0x28;
+    shared_mgs.insert(shared_mgs.end(), {0x02, 0x01, 0x00, 0x01, 0x0F, 0xFF});
+    appendMgsMusicTrack(shared_mgs, header, 1, {0x49, 0x01, 0xFF});
+    appendMgsMusicTrack(shared_mgs, header, 9, {0x8F, 0x49, 0x01, 0xFF});
+    check_shared(mgstc::engine::importTones(shared_mgs, "mgs"), mgstc::engine::TimbreSource::Psg);
+
     REQUIRE_EQ(opll_timbre->embedded_timbres.empty(), true);
 
     const std::string rom_source = "@e0 = { f }\n9 @5 @e0 c\n";
@@ -1712,7 +1787,10 @@ void requireTimedMmlImport(const mgstc::engine::ToneImportResult& result,
     REQUIRE_EQ(countImportedType(result, mgstc::engine::ImportedToneType::Composite), expected_count);
     REQUIRE_EQ(result.errors, expected_errors);
     REQUIRE_EQ(result.valid(), expected_count != 0);
-    for (const auto& candidate : result.candidates) REQUIRE_EQ(candidate.warnings.empty(), true);
+    for (const auto& candidate : result.candidates) {
+        REQUIRE_EQ(candidate.warnings.size(), std::size_t{1});
+        REQUIRE_EQ(candidate.warnings.front().message, "Missing OPLL base tone: @2 Piano was set");
+    }
 }
 
 void testToneImportMmlTimedRhythmUse() {
@@ -1865,7 +1943,8 @@ void testToneImportMmlIntegerOverflowWarnings() {
         const auto result = mgstc::engine::importTones(bytes, "mus");
         REQUIRE_EQ(result.valid(), true);
         REQUIRE_EQ(countImportedType(result, mgstc::engine::ImportedToneType::Composite), 1);
-        REQUIRE_EQ(result.candidates.front().warnings.empty(), true);
+        REQUIRE_EQ(result.candidates.front().warnings.size(), std::size_t{1});
+        REQUIRE_EQ(result.candidates.front().warnings.front().message, "Missing OPLL base tone: @2 Piano was set");
     };
     accepted("#tempo 120\n#opll_mode 0", "F (15 )1 @e0 c");
     accepted("#tempo \t120 \t\n#opll_mode \t0 \t", "F ( 15 ) 1 @e0 c");

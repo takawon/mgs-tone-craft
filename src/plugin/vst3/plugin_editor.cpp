@@ -228,6 +228,15 @@ void MgstcAudioProcessorEditor::showPendingStateNotice() {
     case Kind::SaveFailed:
         message = juce::String::fromUTF8("MGSTCの保存データを生成できませんでした。現在の音色と設定は保持されています。");
         break;
+    case Kind::OpllBaseCompleted: {
+        juce::StringArray addresses;
+        for (std::size_t address = 0; address < notice->missing.size(); ++address)
+            if (notice->missing.test(address))
+                addresses.add("P" + juce::String(static_cast<int>(address + 1)).paddedLeft('0', 3));
+        message = juce::String::fromUTF8("基本音色が未設定のOPLLレイヤーに @2 Piano を設定しました。変更を残すにはプロジェクトを保存してください。")
+            + "\n\n" + addresses.joinIntoString(", ");
+        break;
+    }
     case Kind::Count: return;
     }
     if (notice->count > 1)

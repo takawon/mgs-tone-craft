@@ -760,6 +760,21 @@ struct CompositeEditorComponentTestAccess {
     }
     static void editName(CompositeEditorComponent& editor, const std::string& name) { editor.timbre_.name = name; }
     static void pollOwned(CompositeEditorComponent& editor) { editor.timerCallback(); }
+    static void loadComposite(CompositeEditorComponent& editor, mgstc::engine::CompositeTimbre sound) {
+        editor.applyLoadedCompositeProgram(std::move(sound), "loaded");
+    }
+    static std::function<void()> requestLoad(CompositeEditorComponent& editor,
+                                              mgstc::engine::CompositeTimbre sound) {
+        std::function<void()> pending;
+        editor.requestLoadCompositeProgram(std::move(sound), "loaded", false,
+            [&](juce::Component*, const juce::String&, std::function<void()> action) {
+                pending = std::move(action);
+            });
+        return pending;
+    }
+    static bool missingBaseNotice(CompositeEditorComponent& editor) {
+        return editor.status_.getText().contains("@2 Piano");
+    }
     static void assignBase(CompositeEditorComponent& editor, std::size_t layer,
         std::optional<std::uint64_t> id) { editor.assignLayerLibraryId(layer, id); }
     static void start(CompositeEditorComponent& editor, std::uint8_t note,
@@ -5248,6 +5263,94 @@ void testHostBankStateKeepsPlayingAndEditingIndependent() {
         "playing address and previous PCM are silent until repair");
 }
 
+void testMissingOpllBaseStateRestore() {
+    using namespace mgstc::engine;
+    using namespace mgstc::plugin;
+    using Notice = MgstcAudioProcessor::StateNoticeKind;
+    struct DirtyListener final : juce::AudioProcessorListener {
+        int changed{};
+        void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails& details) override {
+            if (details.nonParameterStateChanged) ++changed;
+        }
+    };
+    auto explicit_piano = opllOnlyTimbre();
+    explicit_piano.layers.front().base_opll_rom = 2;
+    explicit_piano.layers.front().start_delay_value = 0;
+    auto missing = explicit_piano;
+    missing.layers.front().base_opll_rom.reset();
+    require(!missing.layers.front().base_timbre, "OPLL fixture lacks both base choices");
+
+    auto source = std::make_unique<PluginBankStateDocument>();
+    source->bank.playing = 3;
+    source->bank.editing = 40;
+    source->bank.entries[3] = BankProgram::fromSound(missing);
+    source->bank.entries[127] = BankProgram::fromSound(missing);
+    auto existing = explicit_piano;
+    existing.layers.front().base_opll_rom = 0;
+    source->bank.entries[40] = BankProgram::fromSound(existing);
+    source->selected_layer_hint = source->bank.entries[40]->layer_ids.front();
+    source->editor_tab_hint = 2;
+    const auto bytes = serializePluginState(*source);
+    require(!bytes.empty() && verifySavedPluginState(*source, bytes),
+        "State serialization self-verification preserves authored missing base");
+    const auto raw = parsePluginBankState(bytes.data(), bytes.size());
+    require(raw.status == PluginStateStatus::Ok && !raw.document.bank.entries[3]->sound.layers.front().base_opll_rom,
+        "wire decoder preserves authored absence for self-verification");
+
+    DirtyListener listener;
+    auto host = std::make_unique<MgstcAudioProcessor>();
+    host->addListener(&listener);
+    host->setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+    auto saved = host->copyPluginBankState();
+    require(saved->bank.playing == 3 && saved->bank.editing == 40
+        && saved->selected_layer_hint == source->selected_layer_hint && saved->editor_tab_hint == 2
+        && !saved->bank.entries[0], "State completion preserves selected and empty addresses");
+    for (const std::size_t address : {3, 127}) {
+        const auto& before = *source->bank.entries[address];
+        const auto& after = *saved->bank.entries[address];
+        require(after.sound.layers.front().base_opll_rom == 2
+            && after.layer_ids == before.layer_ids && after.layer_id_high_water == before.layer_id_high_water
+            && after.sound.layers.front().timbre_automation == before.sound.layers.front().timbre_automation,
+            "playing and unselected Programs complete the base and preserve identity and events");
+    }
+    require(saved->bank.entries[40]->sound.layers.front().base_opll_rom == 0,
+        "explicit @0 survives State restore");
+    const auto notice = host->pendingStateNotice();
+    require(notice && notice->kind == Notice::OpllBaseCompleted && notice->missing.count() == 2
+        && notice->missing.test(3) && notice->missing.test(127),
+        "completion warning retains affected addresses without an editor");
+    require(listener.changed == 1, "host marked modified after successful State completion");
+    const auto stored = stateBytes(*host);
+    const auto restored = parsePluginBankState(stored.getData(), stored.getSize());
+    require(restored.status == PluginStateStatus::Ok
+        && restored.document.bank.entries[3]->sound.layers.front().base_opll_rom == 2,
+        "next explicit State save contains the completed base");
+    host->acknowledgeStateNotice(notice->kind, notice->generation);
+    host->setStateInformation(stored.getData(), static_cast<int>(stored.getSize()));
+    require(listener.changed == 1 && !host->pendingStateNotice(),
+        "restoring already completed State does not mark modified or warn again");
+    host->removeListener(&listener);
+
+    auto reference = std::make_unique<MgstcAudioProcessor>();
+    require(reference->replacePluginState(documentFrom(explicit_piano, 0, {})), "explicit Piano reference");
+    host->prepareToPlay(48000, 512);
+    reference->prepareToPlay(48000, 512);
+    const auto completed_pcm = captureHostNotePcm(*host, 4096);
+    require(peakOf(completed_pcm) > 0.001 && completed_pcm == captureHostNotePcm(*reference, 4096),
+        "completed State plays explicit @2 Piano even without an editor");
+
+    auto legacy = serializePluginState(documentFrom(missing, 0, {}));
+    require(!legacy.empty(), "legacy sound with missing base is readable");
+    for (const auto& old : {asLegacyV1(legacy), legacy}) {
+        auto migrated = std::make_unique<MgstcAudioProcessor>();
+        migrated->setStateInformation(old.data(), static_cast<int>(old.size()));
+        require(migrated->copyPluginState().sound.layers.front().base_opll_rom == 2
+            && migrated->pendingStateNotice()->kind == Notice::OpllBaseCompleted,
+            "v1/v2 restore completes the migrated Program and reports the change");
+    }
+}
+
 void testBankRestoreRecoversMissingSnapshotsByProgram() {
     using namespace mgstc::engine;
     using namespace mgstc::plugin;
@@ -5824,6 +5927,9 @@ void testEditorParityCorrections() {
     MgstcAudioProcessor other;
     auto original = mgstc::engine::defaultCompositeTimbre();
     require(processor.replacePluginState(documentFrom(original, 0, {})), "parity seed");
+    original.layers.at(2).base_opll_rom = 2;
+    require(sameAuthoringSound(processor.copyPluginState().sound, original),
+        "parity seed completes only the missing OPLL base before conversion");
     mgstc::plugin::PluginEditorContext context(processor);
     mgstc::app::EditorLink link;
     mgstc::app::CompositeEditorComponent component(context, link,
@@ -7463,6 +7569,52 @@ void testVst3CompositeScopeScaleUsesDeliveredPcm() {
     EditorAccess::stop(editor);
 }
 
+void testMissingOpllBaseEditorCompletion() {
+    using EditorAccess = mgstc::app::CompositeEditorComponentTestAccess;
+    using namespace mgstc::engine;
+    MgstcAudioProcessor processor;
+    processor.prepareToPlay(48'000.0, 512);
+    auto sound = defaultCompositeTimbre();
+    const auto it = std::find_if(sound.layers.begin(), sound.layers.end(),
+        [](const auto& layer) { return layer.source == TimbreSource::Opll; });
+    require(it != sound.layers.end(), "default composite includes OPLL");
+    const auto index = static_cast<std::size_t>(std::distance(sound.layers.begin(), it));
+    mgstc::plugin::PluginEditorContext context(processor);
+    mgstc::app::EditorLink link;
+    mgstc::app::CompositeEditorComponent editor(context, link,
+        [](const juce::String&, std::optional<std::uint64_t>) {},
+        [] {}, [](std::uint8_t) {}, [](juce::Component*) {}, [] {}, sound);
+    EditorAccess::assignBase(editor, index, {});
+    const auto& cleared = EditorAccess::sound(editor).layers[index];
+    require(!cleared.base_timbre && cleared.base_opll_rom == 2
+            && editor.hasUnsavedChanges() && EditorAccess::missingBaseNotice(editor),
+        "clearing OPLL base sets ROM Piano, reports completion and marks unsaved");
+    juce::AudioBuffer<float> audio(2, 512);
+    juce::MidiBuffer midi;
+    processor.processBlock(audio, midi);
+    auto missing = sound;
+    missing.layers[index].base_timbre.reset();
+    missing.layers[index].base_opll_rom.reset();
+    EditorAccess::loadComposite(editor, missing);
+    require(EditorAccess::sound(editor).layers[index].base_opll_rom == 2
+            && editor.hasUnsavedChanges() && EditorAccess::missingBaseNotice(editor),
+        "loading missing OPLL base marks completed author data unsaved");
+    processor.processBlock(audio, midi);
+    missing.layers[index].base_opll_rom = 0;
+    auto pending = EditorAccess::requestLoad(editor, missing);
+    require(bool(pending), "completed tone requires confirmation before replacement");
+    pending = {};
+    require(EditorAccess::sound(editor).layers[index].base_opll_rom == 2
+            && editor.hasUnsavedChanges() && EditorAccess::missingBaseNotice(editor),
+        "cancel preserves completed tone and its unsaved status");
+    pending = EditorAccess::requestLoad(editor, missing);
+    require(bool(pending), "retry still requires confirmation");
+    pending();
+    require(EditorAccess::sound(editor).layers[index].base_opll_rom == 0
+            && !editor.hasUnsavedChanges() && !EditorAccess::missingBaseNotice(editor),
+        "loading explicit ROM Violin preserves selection with clean baseline");
+}
+
 void testCompositeEditorDelayedKeyOff() {
     using EditorAccess = mgstc::app::CompositeEditorComponentTestAccess;
     MgstcAudioProcessor processor;
@@ -7727,9 +7879,11 @@ void testCompositeWavUiTransactions() {
         "seed VST3 state with the editor's initial authoring snapshot");
     // A Live commit stays unacknowledged until the host processes an audio block.
     processEmpty(processor, 512);
+    require(processor.copyPluginState().sound.layers.back().base_opll_rom == 2,
+        "host snapshot completes the missing OPLL base before editor hydration");
     mgstc::app::CompositeEditorComponent editor(context, link,
         [](const juce::String&, std::optional<std::uint64_t>) {}, [] {}, [](std::uint8_t) {},
-        [](juce::Component*) {}, [] {}, original);
+        [](juce::Component*) {}, [] {}, processor.copyPluginState().sound);
     // Let editor hydration and its posted text-control notifications settle
     // before taking the authoring-state baseline for this transaction test.
     juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
@@ -10042,6 +10196,7 @@ int main() {
             testPluginBankStateWire();
             testPluginStateFoundation();
             testHostBankStateKeepsPlayingAndEditingIndependent();
+            testMissingOpllBaseStateRestore();
             testBankRestoreRecoversMissingSnapshotsByProgram();
             testBankSaveSelfVerifiesWithoutChangingLiveState();
             testStateNoticeAppearsWhenEditorIsOpened();
@@ -10144,6 +10299,7 @@ int main() {
         testWideSoftwareLfoMatchesDirectEngineCoreWithPitchEnvelope();
         testSccMorphPluginStateCompatibility();
         testHostBankStateKeepsPlayingAndEditingIndependent();
+        testMissingOpllBaseStateRestore();
         testBankRestoreRecoversMissingSnapshotsByProgram();
         testBankSaveSelfVerifiesWithoutChangingLiveState();
         testStateNoticeAppearsWhenEditorIsOpened();
@@ -10170,6 +10326,7 @@ int main() {
         testProcessorHardwareCongestionWithMockRpc();
         testOpllKeyoffSilenceDeadline();
         testCommittedTimelineEditSupersedesPickerPreview();
+        testMissingOpllBaseEditorCompletion();
         testCompositeEditorDelayedKeyOff();
         testPluginSoundAuthority();
         testTemporaryCompositePreviewPreservesState();

@@ -96,7 +96,7 @@ void decorateRegisterChoices(ImportedToneCandidate& candidate);
 
 [[nodiscard]] bool looksLikeMgsBinary(std::span<const std::uint8_t> bytes);
 [[nodiscard]] bool looksLikeCompressedMgs(std::span<const std::uint8_t> bytes);
-[[nodiscard]] bool looksLikeMgsMml(std::span<const std::uint8_t> bytes);
+[[nodiscard]] bool looksLikeMgsMml(std::span<const std::uint8_t> bytes, bool require_valid_body = false);
 [[nodiscard]] bool looksLikeMusicaVcd(std::span<const std::uint8_t> bytes);
 [[nodiscard]] bool looksLikeSccMusixxSng(std::span<const std::uint8_t> bytes);
 [[nodiscard]] bool looksLikeVgm(std::span<const std::uint8_t> bytes);

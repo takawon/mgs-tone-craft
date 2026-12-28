@@ -768,6 +768,24 @@ void setEnvelopeTimelineRange(
     const EnvelopeEvent& event,
     const TimbreNumberResolution* numbers = nullptr) noexcept;
 
+// Apply to the authoring copy after decoding and reference resolution.
+// Presence, even of an invalid value, must never mask a validation error.
+inline bool completeMissingOpllBase(CompositeLayer& layer) noexcept {
+    if (layer.source != TimbreSource::Opll || layer.base_timbre || layer.base_opll_rom) {
+        return false;
+    }
+    layer.base_opll_rom = 2;  // Piano
+    return true;
+}
+
+inline bool completeMissingOpllBase(CompositeTimbre& timbre) noexcept {
+    bool changed = false;
+    for (auto& layer : timbre.layers) {
+        changed |= completeMissingOpllBase(layer);
+    }
+    return changed;
+}
+
 // Track-side / §6.5.1 helpers for the layer base patch (`@n` or ROM).
 [[nodiscard]] inline bool layerUsesOpllRomBase(
     const CompositeLayer& layer) noexcept {

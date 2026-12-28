@@ -160,6 +160,171 @@ void testMorphUsesOrdinaryCompilerWithoutChangingSource() {
     }
 }
 
+void testCompletedOpllBaseMatchesExplicitPiano() {
+    auto source = defaultCompositeTimbre();
+    source.layers.erase(source.layers.begin(), source.layers.begin() + 2);
+    auto& layer = source.layers.front();
+    layer.base_timbre.reset();
+    layer.base_opll_rom.reset();
+    layer.volume = 15;
+    // An authored change at count 4 must not become the key-on tone.
+    layer.envelope_timeline.length_counts = 8;
+    layer.timbre_automation = {{
+        .kind = EnvelopeEventKind::Timbre,
+        .value = 5,
+        .count = 4,
+        .timbre_pick = TimbrePick::OpllRom,
+    }};
+    auto explicit_piano = source;
+    explicit_piano.layers.front().base_opll_rom = 2;
+    require(completeMissingOpllBase(source), "missing OPLL base completed");
+    require(source == explicit_piano, "completion changes only the base to @2");
+    require(!completeMissingOpllBase(source), "already completed base is unchanged");
+
+    const auto exported = formatMgsComposite(source);
+    require(exported.valid(), "completed OPLL tone exports");
+    require(exported.source.find("@2") != std::string::npos, "MGSC includes @2");
+    require(exported.source.find("@v") == std::string::npos, "ROM base emits no @v");
+    const CompositeWavRenderOptions options{
+        .key_off_frame = 6'400, .frame_count = 7'201};
+    const auto actual = renderCompositeWav(source, options);
+    const auto expected = renderCompositeWav(explicit_piano, options);
+    require(actual.ok() && expected.ok(), "Piano programs render");
+    require(actual.stereo_pcm == expected.stereo_pcm, "completed base and events match explicit Piano");
+    require(std::any_of(actual.mono_pcm.begin(), actual.mono_pcm.begin() + 3'200,
+                        [](float value) { return std::abs(value) > 0.001F; }),
+            "Piano is audible before the authored tone change");
+}
+
+void testCompletedOpllBaseAndOriginalShareChip() {
+    auto source = defaultCompositeTimbre();
+    source.layers.erase(source.layers.begin(), source.layers.begin() + 2);
+    auto& missing = source.layers.front();
+    missing.base_timbre.reset();
+    missing.base_opll_rom.reset();
+    auto original = missing;
+    original.name = "Original";
+    original.channel = 1;
+    original.envelope_number = 3;
+    SavedTimbreReference snapshot;
+    snapshot.library_id = allocateCompositeOwnedTimbreId(source);
+    snapshot.source = TimbreSource::Opll;
+    snapshot.opll_registers = {0x21, 0x24, 0x0A, 0x02, 0xF3, 0xAF, 0x60, 0x26};
+    snapshot.number_mode = TimbreNumberMode::Manual;
+    snapshot.manual_number = 15;
+    original.base_timbre = snapshot;
+    source.layers.push_back(original);
+    const auto numbers_before = resolveTimbreNumbers(source);
+    require(numbers_before.valid(), "original manual assignment valid");
+    require(completeMissingOpllBase(source), "mixed missing base completed");
+    require(source.layers[1] == original, "specified original retained");
+    const auto numbers = resolveTimbreNumbers(source);
+    require(numbers.valid() && numbers.assignments == numbers_before.assignments,
+            "Piano consumes no original-number assignment");
+
+    EngineCore engine;
+    CompositePlaybackPlan plan;
+    require(compileCompositeProgram(engine, source, {}, &plan), "mixed OPLL compile");
+    engine.session().gateUntilNoteOn();
+    require(plan.audible_layers.size() == 2, "both OPLL layers audible");
+    const auto piano_track = plan.physicalTrack(0, 0);
+    const auto original_track = plan.physicalTrack(1, 0);
+    require(engine.session().queueNoteOn(piano_track, 60), "Piano key-on");
+    require(engine.session().queueNoteOn(original_track, 67), "original key-on");
+    require(engine.session().processTick().ok(), "mixed OPLL tick succeeds");
+    bool piano_selected = false;
+    bool original_selected = false;
+    bool original_register_written = false;
+    for (const auto& write : engine.session().writes()) {
+        if (write.chip != ChipId::Opll) continue;
+        if (write.track == piano_track && write.address == 0x30 + piano_track - 8
+            && (write.value >> 4) == 3) piano_selected = true;
+        if (write.track == original_track && write.address == 0x30 + original_track - 8
+            && (write.value >> 4) == 0) original_selected = true;
+        if (write.reason == WriteReason::Patch && write.address < 8) {
+            require(write.track == original_track, "Piano writes no original shared registers");
+            original_register_written = true;
+        }
+    }
+    require(piano_selected && original_selected && original_register_written,
+            "Piano and original select their own instruments");
+    auto automatic = source;
+    automatic.layers[1].base_timbre->number_mode = TimbreNumberMode::Automatic;
+    automatic.layers[1].base_timbre->manual_number.reset();
+    const auto before_auto = resolveTimbreNumbers(automatic);
+    require(!completeMissingOpllBase(automatic), "specified automatic original is retained");
+    require(resolveTimbreNumbers(automatic).assignments == before_auto.assignments,
+            "automatic original numbering is retained");
+    auto rom = source.layers.front();
+    rom.base_opll_rom = 0;
+    require(!completeMissingOpllBase(rom) && rom.base_opll_rom == 0,
+            "explicit @0 remains Violin");
+}
+
+void testOpllCompletionWithAllOriginalNumbersOccupied() {
+    auto source = defaultCompositeTimbre();
+    source.layers.erase(source.layers.begin(), source.layers.begin() + 2);
+    auto& layer = source.layers.front();
+    layer.base_timbre.reset();
+    layer.base_opll_rom.reset();
+    layer.envelope_timeline.length_counts = 20;
+    for (std::uint8_t number = 15; number <= 31; ++number) {
+        SavedTimbreReference original;
+        original.library_id = allocateCompositeOwnedTimbreId(source);
+        original.source = TimbreSource::Opll;
+        original.number_mode = TimbreNumberMode::Manual;
+        original.manual_number = number;
+        original.opll_registers = {0x21, 0x24, 0x0A, 0x02, 0xF3, 0xAF, 0x60, 0x26};
+        source.embedded_timbres.push_back(original);
+        layer.timbre_automation.push_back({
+            .kind = EnvelopeEventKind::Timbre,
+            .value = number,
+            .count = static_cast<std::uint32_t>(number - 14),
+            .target_library_id = original.library_id,
+            .timbre_pick = TimbrePick::Library,
+        });
+    }
+    const auto numbers = resolveTimbreNumbers(source);
+    require(numbers.valid() && numbers.assignments.size() == 17,
+            "all original-number slots occupied");
+    require(completeMissingOpllBase(source), "ROM completion works with all slots occupied");
+    require(layerBasePatchNumber(layer) == 2, "key-on is explicit @2");
+    const auto completed_numbers = resolveTimbreNumbers(source);
+    require(completed_numbers.valid() && completed_numbers.assignments == numbers.assignments,
+            "every occupied original-number slot is retained");
+}
+
+void testRt18cMissingSccWaveRoundTrip() {
+    constexpr auto source =
+        "; #opll_mode 0\n; #tempo 120\n; MGSTC-COMPOSITE name=52543863\n\n"
+        "@r01 = { 1,0, 0,64,32,128,8,16 }\n\n4 v15 @r1\n";
+    static_assert(CompositeWavRenderOptions::kSampleRate == 48'000);
+    const auto measure = [](const ParsedMgsComposite& parsed, const char* stage) {
+        require(parsed.valid() && !parsed.completed_missing_opll_base
+                    && parsed.timbre.layers.size() == 1, "RT18c parses one unchanged layer");
+        const auto& layer = parsed.timbre.layers.front();
+        require(layer.source == TimbreSource::Scc && !layer.base_timbre
+                    && layer.volume_envelope.kind == EnvelopeKind::Rate,
+                "RT18c SCC rate envelope has no base waveform");
+        const auto pcm = renderCompositeWav(parsed.timbre,
+            {.midi_note = 60, .key_off_frame = 48'000, .frame_count = 96'000});
+        require(pcm.ok() && pcm.mono_pcm.size() == 96'000, "RT18c full mono render");
+        double peak = 0.0;
+        for (const float sample : pcm.mono_pcm) {
+            require(std::isfinite(sample), "RT18c finite PCM");
+            peak = std::max(peak, std::abs(double(sample)));
+        }
+        std::fprintf(stderr, "RT18c %s 48000 Hz 96000 frames mono peak %.10g\n", stage, peak);
+        return peak;
+    };
+    const auto parsed = parseMgsComposite(source);
+    const auto original = measure(parsed, "original");
+    const auto output = formatMgsComposite(parsed.timbre);
+    require(output.valid(), "RT18c exports");
+    const auto reloaded = measure(parseMgsComposite(output.source), "roundtrip");
+    require(original == 0.0 && reloaded == 0.0, "RT18c silent before and after roundtrip");
+}
+
 void testFreshStateAndFailures() {
     auto source = defaultCompositeTimbre();
     source.layers.back().base_opll_rom = 2;
@@ -216,6 +381,10 @@ int main() {
         testShiftedLayerLifetime();
         testMorphUsesOrdinaryCompilerWithoutChangingSource();
         testFreshStateAndFailures();
+        testCompletedOpllBaseMatchesExplicitPiano();
+        testCompletedOpllBaseAndOriginalShareChip();
+        testOpllCompletionWithAllOriginalNumbersOccupied();
+        testRt18cMissingSccWaveRoundTrip();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

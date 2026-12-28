@@ -75,7 +75,7 @@ public:
     [[nodiscard]] PluginStateDocument copyPluginState() const;
     [[nodiscard]] std::unique_ptr<PluginBankStateDocument> copyPluginBankState() const;
     [[nodiscard]] std::pair<bool, std::vector<std::uint64_t>> copyEditingIdentity() const;
-    enum class StateNoticeKind : std::uint8_t { MissingData, Rejected, Partial, SaveFailed, Count };
+    enum class StateNoticeKind : std::uint8_t { MissingData, Rejected, Partial, SaveFailed, OpllBaseCompleted, Count };
     struct StateNotice {
         StateNoticeKind kind{};
         std::uint64_t generation{};
@@ -202,6 +202,7 @@ private:
     mutable std::mutex state_notice_mu_;
     std::array<StateNotice, static_cast<std::size_t>(StateNoticeKind::Count)> state_notices_{};
     std::uint64_t state_notice_generation_{};
+    std::atomic<bool> restored_sound_changed_{false};
     void handleAsyncUpdate() override;
     std::function<void()> editor_state_restored_;
     std::atomic<std::uint64_t> state_restore_revision_{0};

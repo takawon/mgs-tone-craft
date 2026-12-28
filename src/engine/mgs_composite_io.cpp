@@ -28,6 +28,7 @@ struct ParsedTrack {
     bool envelope_is_rate{};
     bool has_envelope{};
     std::optional<unsigned> base_number;
+    bool has_base_command{};
 };
 
 struct LayerComment {
@@ -996,6 +997,7 @@ std::optional<ParsedTrack> parseTrackLine(
             result.layer.software_lfo.extra_roughness =
                 *extra_roughness_number;
         } else if (token.starts_with("@")) {
+            result.has_base_command = true;
             if (const auto track_timbre_number = integerAfter(
                     token, "@", 0, 31)) {
                 result.base_number =
@@ -1522,6 +1524,10 @@ ParsedMgsComposite parseMgsComposite(std::string_view source) {
                                 track.layer.base_timbre = timbre->second;
                             }
                         }
+                    }
+                    if (!track.has_base_command
+                        && completeMissingOpllBase(track.layer)) {
+                        result.completed_missing_opll_base = true;
                     }
                     for (auto& event : track.layer.timbre_automation) {
                         if (event.kind != EnvelopeEventKind::Timbre) {

@@ -23,6 +23,7 @@ struct MgsCompositeIoResult {
 struct ParsedMgsComposite {
     CompositeTimbre timbre;
     std::vector<std::string> issues;
+    bool completed_missing_opll_base{};
 
     [[nodiscard]] bool valid() const noexcept {
         return issues.empty();

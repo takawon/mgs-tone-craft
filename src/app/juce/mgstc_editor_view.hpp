@@ -3471,14 +3471,18 @@ private:
         std::string error;
         const auto now = currentUnixTime();
         bool saved = false;
+        bool completed_opll_base = false;
         if (kind == engine::MgstcPortableKind::ToneSet) {
-            const auto document =
+            auto document =
                 engine::deserializeMgstcToneSet(source, &error);
             if (!document) {
                 message = juce::String::fromUTF8(
                     "セットファイルを読み取れませんでした");
                 return false;
             }
+            for (auto& member : document->members)
+                if (auto* composite = std::get_if<engine::CompositeTimbreLibraryEntry>(&member))
+                    completed_opll_base |= engine::completeMissingOpllBase(composite->timbre);
             const auto imported = engine::importMgstcToneSet(
                 *document,
                 timbres_,
@@ -3513,6 +3517,7 @@ private:
             }
             for (const auto& entry : imported->entries()) {
                 auto timbre = entry.timbre;
+                completed_opll_base |= engine::completeMissingOpllBase(timbre);
                 timbre.name = composites_.uniqueName(timbre.name);
                 composites_.add(std::move(timbre), now);
             }
@@ -3529,6 +3534,8 @@ private:
                 "ライブラリへ保存できませんでした");
             return false;
         }
+        if (completed_opll_base)
+            message += juce::String::fromUTF8(" / 基本音色なしのため @2 Piano を設定しました");
         if (list_tab_ != nullptr) {
             list_tab_->reloadFromParent();
         }
@@ -3862,6 +3869,8 @@ public:
               mgstc::engine::defaultCompositeTimbre())),
           performance_keyboard_(session_),
           hydrate_from_host_(initial_timbre.has_value()) {
+        const bool completed_initial_opll = hydrate_from_host_
+            && mgstc::engine::completeMissingOpllBase(timbre_);
         hydrating_ = true;
         setWantsKeyboardFocus(true);
         last_audition_note_ = loadLastAuditionNoteSetting();
@@ -4509,6 +4518,7 @@ public:
         refreshCompositeSelector();
         syncControlsFromModel();
         setEditorBaseline();
+        loaded_missing_opll_base_ = completed_initial_opll;
         setSize(UiLayout::editorWindowW, UiLayout::editorWindowH);
         {
             juce::Component::SafePointer<CompositeEditorComponent> safe(this);
@@ -4538,6 +4548,7 @@ public:
                       "準備完了 / PC鍵盤 Z=C・上段+1oct・PgDn/PgUp=oct移動")
                 : juce::String::fromUTF8(
                       "音声出力を開始できませんでした"));
+        if (completed_initial_opll) updateStatus(missingOpllBaseNotice(true));
     }
 
     ~CompositeEditorComponent() override {
@@ -4895,6 +4906,7 @@ public:
                 library_manager_saved_timbre_ = timbre_;
             }
             timbre_ = entry->timbre;
+            const bool completed = mgstc::engine::completeMissingOpllBase(timbre_);
             composite_program_stale_ = true;
             library_manager_performance_id_ = id;
             if (!configureEngine()) {
@@ -4902,6 +4914,7 @@ public:
                 return;
             }
             startCompositeNote(note, false, true);
+            if (completed) updateStatus(missingOpllBaseNotice(true));
             return;
         }
         startCompositeNote(note, false);
@@ -5134,6 +5147,8 @@ public:
         if (!timbre) {
             return;
         }
+        const bool completed = std::any_of(candidate.warnings.begin(), candidate.warnings.end(),
+            [](const auto& warning) { return warning.message == "Missing OPLL base tone: @2 Piano was set"; });
         if (hasUnsavedChanges()) {
             juce::Component::SafePointer<CompositeEditorComponent> safe(this);
             auto pending = std::make_shared<mgstc::engine::CompositeTimbre>(
@@ -5141,14 +5156,14 @@ public:
             showDiscardConfirmation(
                 this,
                 juce::String::fromUTF8("インポート音色の編集"),
-                [safe, pending] {
+                [safe, pending, completed] {
                     if (safe != nullptr) {
-                        safe->performLoadImportedComposite(*pending);
+                        safe->performLoadImportedComposite(*pending, completed);
                     }
                 });
             return;
         }
-        performLoadImportedComposite(std::move(*timbre));
+        performLoadImportedComposite(std::move(*timbre), completed);
     }
 
     void libraryManagerImportedNoteOn(
@@ -5224,7 +5239,7 @@ public:
     }
 
     [[nodiscard]] bool hasUnsavedChanges() const {
-        return !sameCompositeAuthoring(timbre_, editor_baseline_)
+        return loaded_missing_opll_base_ || !sameCompositeAuthoring(timbre_, editor_baseline_)
             || selected_composite_id_ != editor_baseline_id_;
     }
 
@@ -6062,9 +6077,29 @@ private:
             static_cast<int>(formatted.source.size()));
     }
 
+    void requestLoadCompositeProgram(
+        mgstc::engine::CompositeTimbre loaded, const juce::String& status,
+        bool completed = false,
+        const std::function<void(juce::Component*, const juce::String&,
+                                 std::function<void()>)>& confirm = showDiscardConfirmation) {
+        if (!hasUnsavedChanges()) {
+            applyLoadedCompositeProgram(std::move(loaded), status, completed);
+            return;
+        }
+        juce::Component::SafePointer<CompositeEditorComponent> safe(this);
+        confirm(this, juce::String::fromUTF8("複合音色の読込"),
+            [safe, loaded = std::move(loaded), status, completed]() mutable {
+                if (safe != nullptr)
+                    safe->applyLoadedCompositeProgram(std::move(loaded), status, completed);
+            });
+    }
+
     void applyLoadedCompositeProgram(
         mgstc::engine::CompositeTimbre loaded,
-        const juce::String& status) {
+        const juce::String& status,
+        bool already_completed_opll_base = false) {
+        const bool completed = mgstc::engine::completeMissingOpllBase(loaded)
+            || already_completed_opll_base;
         timbre_ = std::move(loaded);
         if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         selected_composite_id_.reset();
@@ -6076,9 +6111,10 @@ private:
         syncTimelineTimbre(true);
         resetHistoryToCurrent();
         setEditorBaseline();
+        loaded_missing_opll_base_ = completed;
         resized();
         static_cast<void>(configureEngine());
-        updateStatus(status);
+        updateStatus(status + missingOpllBaseNotice(completed));
     }
 
     void openCompositeFile() {
@@ -6107,7 +6143,7 @@ private:
                     "複合音色ファイルを読み取れませんでした"));
             return;
         }
-        applyLoadedCompositeProgram(
+        requestLoadCompositeProgram(
             std::move(*loaded),
             juce::String::fromUTF8("複合音色ファイルを開きました"));
     }
@@ -6144,6 +6180,7 @@ private:
                     "複合音色ファイルを書き込めませんでした"));
             return;
         }
+        if (loaded_missing_opll_base_ && !selected_composite_id_) setEditorBaseline();
         updateStatus(
             juce::String::fromUTF8("複合音色をファイルへ保存しました"));
     }
@@ -6166,10 +6203,11 @@ private:
                         : result.issues.front().c_str()));
             return;
         }
-        applyLoadedCompositeProgram(
+        requestLoadCompositeProgram(
             result.timbre,
             juce::String::fromUTF8(
-                "MGSC複合音色を開きました（編集用メタデータは既定値）"));
+                "MGSC複合音色を開きました（編集用メタデータは既定値）"),
+            result.completed_missing_opll_base);
     }
 
     void saveMgsCompositeFile() {
@@ -6229,10 +6267,11 @@ private:
                         : loaded.issues.front().c_str()));
             return;
         }
-        applyLoadedCompositeProgram(
+        requestLoadCompositeProgram(
             loaded.timbre,
             juce::String::fromUTF8(
-                "MGSC複合音色をクリップボードから貼り付けました"));
+                "MGSC複合音色をクリップボードから貼り付けました"),
+            loaded.completed_missing_opll_base);
     }
 
     [[nodiscard]] static std::int64_t unixTimeNow() {
@@ -6480,7 +6519,8 @@ private:
     }
 
     void performLoadImportedComposite(
-        mgstc::engine::CompositeTimbre timbre) {
+        mgstc::engine::CompositeTimbre timbre, bool already_completed = false) {
+        const bool completed = mgstc::engine::completeMissingOpllBase(timbre) || already_completed;
         stopAudition();
         restoreLibraryManagerTimbre();
         selected_composite_id_.reset();
@@ -6494,11 +6534,12 @@ private:
         editor_baseline_ = mgstc::engine::defaultCompositeTimbre();
         editor_baseline_.layers.clear();
         editor_baseline_id_.reset();
+        loaded_missing_opll_base_ = completed;
         resetHistoryToCurrent();
         static_cast<void>(configureEngine());
         updateStatus(
             juce::String::fromUTF8(
-                "インポートした複合音色を編集中（未保存）"));
+                "インポートした複合音色を編集中（未保存）") + missingOpllBaseNotice(completed));
     }
 
     void selectCompositePreview() {
@@ -6528,6 +6569,7 @@ private:
             return;
         }
         composite_preview_ = entry->timbre;
+        const bool completed = mgstc::engine::completeMissingOpllBase(*composite_preview_);
         composite_ab_next_b_ = false;
         composite_ab_.setEnabled(true);
         auditionCompositeModel(*composite_preview_);
@@ -6537,7 +6579,7 @@ private:
             persistCompositeTimbreLibrary(composite_library_));
         updateStatus(
             juce::String::fromUTF8(
-                "B 保存済み複合音色を試聴中。「読込」で編集へ反映します"));
+                "B 保存済み複合音色を試聴中。「読込」で編集へ反映します") + missingOpllBaseNotice(completed));
     }
 
     void auditionCompositeModel(
@@ -6547,6 +6589,7 @@ private:
             import_preview_saved_ = timbre_;
         }
         timbre_ = model;
+        const bool completed = mgstc::engine::completeMissingOpllBase(timbre_);
         composite_program_stale_ = true;
         if (!session_.snapshot().audio_running) {
             engine_ready_ = false;
@@ -6559,6 +6602,7 @@ private:
         }
         prepareEngineForProgramEdit();
         startCompositeNote(last_audition_note_, true, true, false);
+        if (completed) updateStatus(missingOpllBaseNotice(true));
     }
 
     void auditionCompositeAb() {
@@ -6629,6 +6673,7 @@ private:
         stopAudition();
         selected_composite_id_ = id;
         timbre_ = entry->timbre;
+        const bool completed = mgstc::engine::completeMissingOpllBase(timbre_);
         if (hydrate_from_host_) timbre_.editor_layer_ids.emplace();
         composite_program_stale_ = true;
         static_cast<void>(
@@ -6641,11 +6686,12 @@ private:
         syncControlsFromModel();
         syncTimelineTimbre(true);
         setEditorBaseline();
+        loaded_missing_opll_base_ = completed;
         resetHistoryToCurrent();
         static_cast<void>(configureEngine());
-        updateStatus(
-            juce::String::fromUTF8("複合音色を読み込みました"));
         auditionAfterEdit();
+        updateStatus(juce::String::fromUTF8("複合音色を読み込みました")
+            + missingOpllBaseNotice(completed));
     }
 
     void saveCompositeTimbre(bool save_as) {
@@ -6751,6 +6797,7 @@ private:
             return;
         }
         auto copy = source->timbre;
+        const bool completed = mgstc::engine::completeMissingOpllBase(copy);
         copy.name = composite_library_.uniqueName(copy.name);
         selected_composite_id_ =
             composite_library_.add(copy, unixTimeNow());
@@ -6765,7 +6812,7 @@ private:
         syncControlsFromModel();
         setEditorBaseline();
         updateStatus(
-            juce::String::fromUTF8("複合音色を複製しました"));
+            juce::String::fromUTF8("複合音色を複製しました") + missingOpllBaseNotice(completed));
     }
 
     void renameSelectedCompositeTimbre() {
@@ -6810,7 +6857,9 @@ private:
         timbre_.name = requested;
         refreshCompositeSelector();
         syncControlsFromModel();
+        const bool pending_completion = loaded_missing_opll_base_;
         setEditorBaseline();
+        loaded_missing_opll_base_ = pending_completion;
         updateStatus(
             juce::String::fromUTF8("複合音色名を変更しました"));
     }
@@ -6864,7 +6913,13 @@ private:
         }
     }
 
+    static juce::String missingOpllBaseNotice(bool completed) {
+        return completed ? juce::String::fromUTF8(
+            " / 基本音色なしのため @2 Piano を設定しました") : juce::String{};
+    }
+
     void setEditorBaseline() {
+        loaded_missing_opll_base_ = false;
         editor_baseline_ = timbre_;
         editor_baseline_id_ = selected_composite_id_;
     }
@@ -7068,12 +7123,14 @@ private:
             preserveReferencedBaseSnapshot(index);
             timbre_.layers[index].base_timbre.reset();
             timbre_.layers[index].base_opll_rom.reset();
+            const bool completed = mgstc::engine::completeMissingOpllBase(timbre_.layers[index]);
             static_cast<void>(invalidateEditedSccMorphPlans(before, timbre_));
             refreshTimbreSelectors();
             syncControlsFromModel();
             syncTimelineTimbre();
             recordHistory();
             static_cast<void>(configureEngine());
+            if (completed) updateStatus(missingOpllBaseNotice(true));
             return;
         }
         const auto* entry = timbre_library_.find(*library_id);
@@ -7193,6 +7250,10 @@ private:
         if (selected <= 0
             || static_cast<std::size_t>(selected)
                 > timbre_library_ids_[index].size()) {
+            if (timbre_.layers[index].source == mgstc::engine::TimbreSource::Opll) {
+                assignLayerLibraryId(index, std::nullopt);
+                return;
+            }
             preserveReferencedBaseSnapshot(index);
             timbre_.layers[index].base_timbre.reset();
             timbre_.layers[index].base_opll_rom.reset();
@@ -8275,6 +8336,7 @@ private:
     bool composite_ab_next_b_{true};
     std::vector<std::string> composite_filter_tags_;
     mgstc::engine::CompositeTimbre editor_baseline_;
+    bool loaded_missing_opll_base_{};
     std::optional<int> ui_scale_session_override_;
     std::optional<std::uint64_t> editor_baseline_id_;
     std::array<std::vector<std::uint64_t>, 3>
@@ -14311,7 +14373,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] auto conversionEditControls() {
+    [[nodiscard]] std::array<juce::Component*, 25> conversionEditControls() {
         return std::array<juce::Component*, 25>{
             &patch_panel_, &load_, &save_, &paste_, &undo_, &redo_, &rom_preset_, &rom_load_,
             &import_wave_, &import_audacity_, &convert_to_scc_, &library_list_, &library_load_,

@@ -611,6 +611,21 @@ CompositeTimbre makeSelfContainedComposite(
         if (layer.base_timbre) {
             return;
         }
+        // The first OPLL music-track use records the actual initial patch,
+        // including a missing @ command. Envelope events remain later changes.
+        if (layer.source == TimbreSource::Opll && usage.opll) {
+            if (const auto number = usage.primary_opll) {
+                if (embedOpll(*number)) {
+                    layer.base_timbre = opll_refs[*number];
+                    layer.base_timbre->name = envelope_layer.name;
+                } else if (*number <= 14) {
+                    layer.base_opll_rom = static_cast<std::uint8_t>(*number);
+                }
+            } else if (completeMissingOpllBase(layer)) {
+                warnings.push_back({"Missing OPLL base tone: @2 Piano was set"});
+            }
+            return;
+        }
         const auto firstToneNumber =
             [](const std::optional<unsigned>& primary,
                const std::set<unsigned>& track)
@@ -630,30 +645,7 @@ CompositeTimbre makeSelfContainedComposite(
                 return event.kind == EnvelopeEventKind::Timbre;
             });
         if (!envelope_has_timbre) {
-            if (layer.source == TimbreSource::Opll && usage.opll) {
-                if (const auto number = firstToneNumber(
-                        usage.primary_opll, usage.track_opll)) {
-                    if (embedOpll(*number)) {
-                        layer.base_timbre = opll_refs[*number];
-                        layer.base_timbre->name = envelope_layer.name;
-                        return;
-                    }
-                    if (*number <= 14) {
-                        layer.base_opll_rom =
-                            static_cast<std::uint8_t>(*number);
-                        return;
-                    }
-                }
-                if (!opll_refs.empty()) {
-                    layer.base_timbre = opll_refs.begin()->second;
-                    if (layer.base_timbre->name.empty()) {
-                        layer.base_timbre->name = envelope_layer.name;
-                    }
-                    return;
-                }
-                seedDefaultLayerTimbre(timbre, layer);
-                return;
-            }
+
             if (layer.source == TimbreSource::Scc && usage.scc) {
                 if (const auto number = firstToneNumber(
                         usage.primary_scc, usage.track_scc)) {
@@ -953,6 +945,10 @@ ToneImportFormat detectToneImportFormat(
         return ToneImportFormat::MusicaVcd;
     }
     if (looksLikeSccMusixxSng(bytes)) {
+        // A short MUS source can also look like a table of 40-byte SNG records.
+        if (normalizedExtension(extension) == "mus" && looksLikeMgsMml(bytes, true)) {
+            return ToneImportFormat::MgsMml;
+        }
         return ToneImportFormat::SccMusixxSng;
     }
     if (looksLikeMgsMml(bytes)) {

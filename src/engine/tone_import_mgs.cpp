@@ -984,18 +984,28 @@ void collectMmlEnvelopeUse(
 [[nodiscard]] std::optional<tone_import_detail::EnvelopeChipUse>
 usageOrUnusedPsg(
     const std::map<unsigned, tone_import_detail::EnvelopeChipUse>& usage,
-    unsigned number) {
+    unsigned number, const tone_import_detail::DefinedTones& tones,
+    std::vector<ImportWarning>& warnings, std::string_view prefix = {}) {
     const auto found = usage.find(number);
-    if (found != usage.end()) {
-        if (found->second.anyChip()) {
-            return found->second;
-        }
-        // Present but empty: used only while OPLL rhythm mode was on.
-        return std::nullopt;
+    if (found == usage.end()) {
+        tone_import_detail::EnvelopeChipUse psg;
+        psg.psg = true;
+        return psg;
     }
-    tone_import_detail::EnvelopeChipUse psg;
-    psg.psg = true;
-    return psg;
+    auto chips = found->second;
+    if (chips.opll && chips.primary_opll
+        && (*chips.primary_opll > 31
+            || (*chips.primary_opll > 14 && !tones.opll.contains(*chips.primary_opll)))) {
+        warnings.push_back({std::string(prefix) + "envelope references an undefined OPLL base tone: "
+            + std::to_string(*chips.primary_opll)});
+        // An invalid OPLL reference does not invalidate other uses of this envelope.
+        chips.opll = false;
+        chips.primary_opll.reset();
+        chips.track_opll.clear();
+    }
+    // Rhythm-only uses and invalid-only references must not become unused PSG tones.
+    if (!chips.anyChip()) return std::nullopt;
+    return chips;
 }
 
 bool addEnvelopeCandidate(
@@ -1080,15 +1090,31 @@ bool looksLikeMgsBinary(std::span<const std::uint8_t> bytes) {
         && *header + static_cast<std::size_t>(voice) < bytes.size();
 }
 
-bool looksLikeMgsMml(std::span<const std::uint8_t> bytes) {
+bool looksLikeMgsMml(std::span<const std::uint8_t> bytes, bool require_valid_body) {
     if (bytes.empty() || looksLikeMgsBinary(bytes) || looksLikeVgm(bytes)) {
         return false;
     }
     const std::string_view text(
         reinterpret_cast<const char*>(bytes.data()), bytes.size());
     for (const char kind : {'v', 's', 'e', 'r'}) {
-        if (!extractMgsSourceDefinitions(text, kind).empty()) {
-            return true;
+        for (const auto& definition : extractMgsSourceDefinitions(text, kind)) {
+            if (!require_valid_body) return true;
+            if (kind == 'r') {
+                RateEnvelope rate{};
+                if (parseMgsRateBody(definition.body, rate)) return true;
+            } else if (kind == 'e') {
+                bool stripped = false;
+                CompositeLayer layer;
+                layer.source = TimbreSource::Psg;
+                std::vector<std::string> issues;
+                if (parseMgsSequenceBody(stripPsgModeNoiseTokens(definition.body, stripped),
+                                         layer, issues)) return true;
+            } else {
+                const auto source = std::string("@") + kind + std::to_string(definition.number)
+                    + " = {" + definition.body + "}";
+                if (kind == 'v' && parseMgsOpllDefinition(source)) return true;
+                if (kind == 's' && parseMgsSccDefinition(source)) return true;
+            }
         }
     }
     return false;
@@ -1277,7 +1303,7 @@ ToneImportResult importMgsBinary(std::span<const std::uint8_t> bytes) {
     }
     for (const auto& envelope : envelopes) {
         const auto usage = usageOrUnusedPsg(
-            usage_by_envelope, envelope.number);
+            usage_by_envelope, envelope.number, tones, voice_warnings, "MGS voice definitions: ");
         if (!addEnvelopeCandidate(result, envelope, tones, "MGS", usage))
             warn_voice("broken envelope definition " + std::to_string(envelope.number) + " was skipped");
     }
@@ -1343,10 +1369,8 @@ ToneImportResult importMgsMml(std::string_view text) {
                 {"PSG noise and tone/noise mode commands were skipped"});
         }
         const auto usage = usageOrUnusedPsg(
-            usage_by_envelope, definition.number);
-        if (!usage) {
-            continue;
-        }
+            usage_by_envelope, definition.number, tones, timing_warnings);
+        if (!usage) continue;
         auto timbre = tone_import_detail::makeSelfContainedComposite(
             std::move(layer),
             tones,
@@ -1370,19 +1394,18 @@ ToneImportResult importMgsMml(std::string_view text) {
         layer.volume_envelope.rate = rate;
         std::vector<ImportWarning> warnings;
         const auto usage = usageOrUnusedPsg(
-            usage_by_envelope, definition.number);
-        if (!usage) {
-            continue;
-        }
+            usage_by_envelope, definition.number, tones, timing_warnings);
+        if (!usage) continue;
         auto timbre = tone_import_detail::makeSelfContainedComposite(
             std::move(layer),
             tones,
             tone_import_detail::paddedImportNumber(definition.number),
             warnings,
             *usage);
-        tone_import_detail::addCandidate(
-            result.candidates,
-            tone_import_detail::makeCompositeCandidate(std::move(timbre), "MML"));
+        auto candidate = tone_import_detail::makeCompositeCandidate(
+            std::move(timbre), "MML");
+        candidate.warnings = std::move(warnings);
+        tone_import_detail::addCandidate(result.candidates, std::move(candidate));
     }
     if (!timing_warnings.empty()) {
         for (auto& candidate : result.candidates)

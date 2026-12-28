@@ -1379,6 +1379,12 @@ void MgstcAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
             document.editor_tab_hint = 0;
         }
     }
+    BankAddresses completed;
+    for (std::size_t address = 0; address < document.bank.entries.size(); ++address) {
+        auto& entry = document.bank.entries[address];
+        if (entry && mgstc::engine::completeMissingOpllBase(entry->sound))
+            completed.set(address);
+    }
     auto bank = std::make_unique<PluginBankStateDocument>(std::move(document));
     auto editing = projectPluginBankState(*bank);
     const auto mode = host_prepared_.load(std::memory_order_acquire)
@@ -1388,6 +1394,10 @@ void MgstcAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
         return;
     }
     if (refs.missing.any()) publishStateNotice(StateNoticeKind::Partial, refs.missing);
+    if (completed.any()) {
+        restored_sound_changed_.store(true, std::memory_order_release);
+        publishStateNotice(StateNoticeKind::OpllBaseCompleted, completed);
+    }
     notifyEditorStateRestored();
 } catch (const std::bad_alloc&) {
     publishStateNotice(StateNoticeKind::Rejected);
@@ -1425,7 +1435,14 @@ bool MgstcAudioProcessor::replacePluginState(PluginStateDocument document) {
     const auto mode = host_prepared_.load(std::memory_order_acquire)
         ? CommitMode::Live
         : CommitMode::Offline;
+    const bool completed = mgstc::engine::completeMissingOpllBase(document.sound);
     if (!commitPluginState(std::move(document), mode, true, nullptr, {}, true)) return false;
+    if (completed) {
+        BankAddresses addresses;
+        addresses.set(0);
+        restored_sound_changed_.store(true, std::memory_order_release);
+        publishStateNotice(StateNoticeKind::OpllBaseCompleted, addresses);
+    }
     notifyEditorStateRestored();
     return true;
 }
@@ -1471,6 +1488,8 @@ void MgstcAudioProcessor::notifyEditorStateRestored() {
 }
 
 void MgstcAudioProcessor::handleAsyncUpdate() {
+    if (restored_sound_changed_.exchange(false, std::memory_order_acq_rel))
+        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
     if (editor_state_restored_) editor_state_restored_();
 }
 

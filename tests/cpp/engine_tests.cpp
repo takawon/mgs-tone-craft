@@ -4018,6 +4018,67 @@ void testTimbreLibrarySelectedExportAndNonDestructiveImport() {
     REQUIRE_EQ(destination.entries().size(), size_before_invalid);
 }
 
+void testMissingOpllAuthoringCopy() {
+    using namespace mgstc::engine;
+    auto legacy = defaultCompositeTimbre();
+    auto& fm = legacy.layers.at(2);
+    fm.base_timbre.reset();
+    fm.base_opll_rom.reset();
+    auto expected = legacy;
+    expected.layers[2].base_opll_rom = 2;
+    const auto check = [&](const CompositeTimbre& stored) {
+        auto edit = stored;
+        REQUIRE_EQ(completeMissingOpllBase(edit), true);
+        REQUIRE_EQ(edit == expected, true);
+        REQUIRE_EQ(completeMissingOpllBase(edit), false);
+        REQUIRE_EQ(stored == legacy, true);
+        auto saved = CompositeTimbreLibrary::deserializeTimbreFile(
+            CompositeTimbreLibrary::serializeTimbreFile(edit, 1));
+        REQUIRE_EQ(saved.has_value(), true);
+        REQUIRE_EQ(*saved == expected, true);
+        REQUIRE_EQ(completeMissingOpllBase(*saved), false);
+    };
+    const auto portable = CompositeTimbreLibrary::deserializeTimbreFile(
+        CompositeTimbreLibrary::serializeTimbreFile(legacy, 0));
+    REQUIRE_EQ(portable.has_value(), true);
+    check(*portable);
+    ToneLibraryDatabase db;
+    const auto path = std::filesystem::temp_directory_path()
+        / ("mgstc_f3_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sqlite");
+    REQUIRE_EQ(db.open(path.string()), true);
+    CompositeTimbreLibrary source;
+    const auto id = source.add(legacy, 1);
+    REQUIRE_EQ(db.replaceComposites(source), true);
+    TimbreLibrary singles;
+    CompositeTimbreLibrary loaded;
+    REQUIRE_EQ(db.load(singles, loaded), true);
+    REQUIRE_EQ(loaded.find(id) != nullptr, true);
+    check(loaded.find(id)->timbre);
+    REQUIRE_EQ(loaded.touch(id, 2), true);
+    REQUIRE_EQ(db.replaceComposites(loaded), true);
+    CompositeTimbreLibrary reread;
+    REQUIRE_EQ(db.load(singles, reread), true);
+    REQUIRE_EQ(reread.find(id) != nullptr, true);
+    REQUIRE_EQ(reread.find(id)->timbre == legacy, true);
+    db.close();
+    REQUIRE_EQ(std::filesystem::remove(path), true);
+    for (const auto rom : {0, 14, 15, 255}) {
+        fm.base_opll_rom = static_cast<std::uint8_t>(rom);
+        REQUIRE_EQ(completeMissingOpllBase(fm), false);
+        REQUIRE_EQ(*fm.base_opll_rom, static_cast<std::uint8_t>(rom));
+    }
+    fm.base_timbre.emplace();
+    fm.base_timbre->source = TimbreSource::Scc;
+    fm.base_opll_rom.reset();
+    REQUIRE_EQ(completeMissingOpllBase(fm), false);
+    REQUIRE_EQ(fm.base_opll_rom.has_value(), false);
+    fm.base_timbre->source = TimbreSource::Opll;
+    fm.base_opll_rom = 0;
+    REQUIRE_EQ(completeMissingOpllBase(fm), false);
+    REQUIRE_EQ(fm.base_timbre.has_value(), true);
+    REQUIRE_EQ(*fm.base_opll_rom, std::uint8_t{0});
+}
+
 void testToneLibrarySqliteV1RoundTripAndPortableFormat() {
     using namespace mgstc::engine;
 
@@ -5680,6 +5741,41 @@ void testMgsCompositeSourceRoundTrip() {
         parsed.timbre.layers[1].base_timbre->library_id);
     REQUIRE_EQ(parsed.timbre.layers[2].opll_sustain, true);
     REQUIRE_EQ(parsed.timbre.layers[2].software_lfo, opll.software_lfo);
+}
+
+void testMgsCompositeMissingOpllBase() {
+    using namespace mgstc::engine;
+    const auto missing = parseMgsComposite("@e0 = { f }\n9 v15 @e0\n");
+    REQUIRE_EQ(missing.valid(), true);
+    REQUIRE_EQ(missing.completed_missing_opll_base, true);
+    REQUIRE_EQ(missing.timbre.layers.front().base_opll_rom,
+        std::optional<std::uint8_t>{2});
+    REQUIRE_EQ(missing.timbre.layers.front().base_timbre.has_value(), false);
+    const auto explicit_piano = parseMgsComposite("@e0 = { f }\n9 v15 @2 @e0\n");
+    REQUIRE_EQ(explicit_piano.valid(), true);
+    REQUIRE_EQ(explicit_piano.completed_missing_opll_base, false);
+    const auto formatted = formatMgsComposite(missing.timbre);
+    const auto explicit_formatted = formatMgsComposite(explicit_piano.timbre);
+    REQUIRE_EQ(formatted.valid(), true);
+    REQUIRE_EQ(explicit_formatted.valid(), true);
+    REQUIRE_EQ(formatted.source, explicit_formatted.source);
+    REQUIRE_EQ(formatted.source.find("@2") != std::string::npos, true);
+    REQUIRE_EQ(extractMgsSourceDefinitions(formatted.source, 'v').empty(), true);
+    const auto explicit_violin = parseMgsComposite("9 v15 @0\n");
+    REQUIRE_EQ(explicit_violin.valid(), true);
+    REQUIRE_EQ(explicit_violin.completed_missing_opll_base, false);
+    REQUIRE_EQ(explicit_violin.timbre.layers.front().base_opll_rom,
+        std::optional<std::uint8_t>{0});
+    for (const auto* text : {"9 @15\n", "9 @32\n", "9 @-1\n"}) {
+        const auto invalid = parseMgsComposite(text);
+        REQUIRE_EQ(invalid.valid(), false);
+        REQUIRE_EQ(invalid.completed_missing_opll_base, false);
+        REQUIRE_EQ(invalid.timbre.layers.front().base_opll_rom.has_value(), false);
+    }
+    const auto scc = parseMgsComposite("4 v15\n");
+    REQUIRE_EQ(scc.valid(), true);
+    REQUIRE_EQ(scc.completed_missing_opll_base, false);
+    REQUIRE_EQ(scc.timbre.layers.front().base_timbre.has_value(), false);
 }
 
 void testCompositeLayerRemovalReusesFreedChannel() {
@@ -12613,6 +12709,7 @@ int main(int argc, char** argv) {
         {"TimbreLibraryCrudAndVersionedRoundTrip", testTimbreLibraryCrudAndVersionedRoundTrip},
         {"TimbreTagsNormalizeMatchAndCollectUsage", testTimbreTagsNormalizeMatchAndCollectUsage},
         {"TimbreLibrarySelectedExportAndNonDestructiveImport", testTimbreLibrarySelectedExportAndNonDestructiveImport},
+        {"MissingOpllAuthoringCopy", testMissingOpllAuthoringCopy},
         {"ToneLibrarySqliteV1RoundTripAndPortableFormat", testToneLibrarySqliteV1RoundTripAndPortableFormat},
         {"ToneLibrarySchemaV2PreservesMembers", testToneLibrarySchemaV2PreservesMembers},
         {"FurnaceWavetableAndInstrumentExchange", testFurnaceWavetableAndInstrumentExchange},
@@ -12633,6 +12730,7 @@ int main(int argc, char** argv) {
         {"DefaultCompositeTimbreHasThreeAudibleSources", testDefaultCompositeTimbreHasThreeAudibleSources},
         {"OpllContinuousTimeoutNeverPublishesPartialCandidates", testOpllContinuousTimeoutNeverPublishesPartialCandidates},
         {"MgsCompositeSourceRoundTrip", testMgsCompositeSourceRoundTrip},
+        {"MgsCompositeMissingOpllBase", testMgsCompositeMissingOpllBase},
         {"CompositeLayerRemovalReusesFreedChannel", testCompositeLayerRemovalReusesFreedChannel},
         {"CompositeLayerDuplicateUsesLowestFreeSameSourceChannel",
          testCompositeLayerDuplicateUsesLowestFreeSameSourceChannel},
