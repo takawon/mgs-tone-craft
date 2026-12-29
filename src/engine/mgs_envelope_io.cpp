@@ -48,7 +48,16 @@ struct CountState {
     std::vector<std::string> before_pitch_tokens;
     std::vector<std::string> after_timbre_tokens;
     std::vector<std::string> after_pitch_tokens;
+    // Keep the incoming target in volume. Only an unambiguous pair has
+    // a distinct value to apply after the boundary commands.
     std::optional<VolumeSpec> volume;
+    std::optional<std::int32_t> following_volume;
+    bool multiple_volumes{};
+
+    [[nodiscard]] std::int32_t departureVolume() const noexcept {
+        return following_volume.value_or(volume->value);
+    }
+
     struct OrderedCommand {
         std::string token;
         std::uint32_t order{};
@@ -401,12 +410,14 @@ void collapseTrailingHold(std::vector<std::string>& tokens) {
 [[nodiscard]] bool retainEnvelopePrefix(
     std::vector<std::string>& tokens,
     std::size_t compiled_byte_limit,
-    std::uint32_t& cutoff_count) {
+    std::uint32_t& cutoff_count,
+    const std::vector<std::size_t>& paired_ramp_starts) {
     std::vector<std::string> prefix;
     std::vector<std::string> pending;
     std::size_t prefix_bytes{};
     std::size_t pending_bytes{};
     std::uint32_t count{};
+    std::uint32_t pending_ticks{};
     bool consumed_time = false;
     const auto commit = [&]() {
         if (prefix_bytes + pending_bytes > compiled_byte_limit) {
@@ -427,6 +438,13 @@ void collapseTrailingHold(std::vector<std::string>& tokens) {
         pending.push_back(token);
         pending_bytes += tokenCompiledBytes(token);
         if (const auto duration = tokenDuration(token)) {
+            const auto start = count + pending_ticks;
+            pending_ticks += *duration;
+            // A real ramp writes its target on the next command's tick.
+            // Commit both sides together, including any zero-time commands.
+            if (std::binary_search(paired_ramp_starts.begin(), paired_ramp_starts.end(), start)) {
+                continue;
+            }
             if (!commit()) {
                 cutoff_count = count;
                 if (consumed_time) {
@@ -435,7 +453,8 @@ void collapseTrailingHold(std::vector<std::string>& tokens) {
                 return consumed_time;
             }
             consumed_time = true;
-            count += *duration;
+            count += pending_ticks;
+            pending_ticks = 0;
         }
     }
     // Final zero-time commands also form one indivisible group. If only the
@@ -758,7 +777,23 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
             addIssueOnce(result, MgsEnvelopeIssue::InvalidVolume);
             return;
         }
-        states[event.count].volume = CountState::VolumeSpec{
+        auto& state = states[event.count];
+        const bool pair = state.volume && !state.multiple_volumes
+            && state.volume->automatic && !event.automatic && event.count != 0;
+        state.multiple_volumes = state.volume.has_value();
+        if (pair) {
+            // A matching letter inside '[' can reset a different level
+            // left by the previous traversal.
+            const bool reapply = looping && event.count == *timeline.loop_start_count
+                && event.after_loop_start;
+            if ((!looping || event.count != effective_end)
+                && (event.value != state.volume->value || reapply)) {
+                state.following_volume = event.value;
+            }
+            return;
+        }
+        state.following_volume.reset();
+        state.volume = CountState::VolumeSpec{
             event.value, event.automatic, event.precise,
             event.automatic && event.secondary > 0
                 ? std::optional<std::uint32_t>{
@@ -964,10 +999,11 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
         append_zero_time(cursor);
         if (states[cursor].volume) {
             const auto target_count = next_automatic_volume(cursor);
-            const bool at_auto = states[cursor].volume->automatic;
+            const bool at_auto = states[cursor].volume->automatic
+                && !states[cursor].following_volume;
             const bool ramp_started = automatic_ramp_started[cursor];
             if (target_count) {
-                const auto origin_value = states[cursor].volume->value;
+                const auto origin_value = states[cursor].departureVolume();
                 const auto target_value =
                     states[*target_count].volume->value;
                 std::vector<std::uint32_t> waypoints;
@@ -985,6 +1021,15 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
                     && !(at_auto && ramp_started);
                 const bool precise_span =
                     states[*target_count].volume->precise;
+                // Expanded ramps sample [start, end). Normally the hold at
+                // end supplies the target. A following letter replaces that
+                // hold, so finish the expansion before the boundary.
+                const auto finish_expansion = [&] {
+                    if (states[*target_count].following_volume) {
+                        setTokenOrigin(tokens, *target_count);
+                        appendHold(tokens, target_value, 1);
+                    }
+                };
                 const auto imported_start =
                     states[*target_count].volume->imported_ramp_start;
                 // An edit inside the imported ramp may add a newer origin.
@@ -996,6 +1041,12 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
                         addIssueOnce(result,
                             MgsEnvelopeIssue::InvalidAutomaticVolumeDuration);
                         return result;
+                    }
+                    // An edit between consecutive imported ramps can
+                    // introduce a letter exactly at the second ramp's start.
+                    // No pre-ramp hold would otherwise establish this value.
+                    if (*imported_start == cursor && states[cursor].following_volume) {
+                        appendHold(tokens, origin_value, 1);
                     }
                     if (precise_span && waypoints.size() > 1
                         && *target_count - *imported_start > 1) {
@@ -1014,6 +1065,7 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
                         }
                         emitPreciseAutomaticTokens(tokens, volumes, cursor,
                             cuts, append_zero_time);
+                        finish_expansion();
                     } else {
                         std::uint32_t from = cursor;
                         for (const auto to : waypoints) {
@@ -1068,17 +1120,26 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
                     for (std::size_t i = 0; i + 1 < waypoints.size(); ++i) {
                         cuts.push_back(waypoints[i]);
                     }
-                    const auto vols = sampleAutomaticRampVolumes(
+                    // For a paired endpoint the origin letter precedes all
+                    // duration samples. Counting it in the sampling window
+                    // would drop the last intermediate level.
+                    const bool separate_origin = emit_origin
+                        && states[*target_count].following_volume.has_value();
+                    auto vols = sampleAutomaticRampVolumes(
                         static_cast<std::uint8_t>(origin_value),
                         static_cast<std::uint8_t>(target_value),
                         duration,
-                        emit_origin);
+                        emit_origin && !separate_origin);
+                    if (separate_origin) {
+                        vols.insert(vols.begin(), static_cast<std::uint8_t>(origin_value));
+                    }
                     emitPreciseAutomaticTokens(
                         tokens,
                         vols,
                         cursor,
                         cuts,
                         append_zero_time);
+                    finish_expansion();
                     current_volume = target_value;
                     previous_volume_count = *target_count;
                     automatic_ramp_started[*target_count] = true;
@@ -1140,8 +1201,7 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
             }
         }
         if (states[cursor].volume) {
-            const auto spec = *states[cursor].volume;
-            current_volume = spec.value;
+            current_volume = states[cursor].departureVolume();
             previous_volume_count = cursor;
         }
 
@@ -1162,16 +1222,21 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
     } else {
         append_zero_time(effective_end);
         if (states[effective_end].volume) {
-            const auto spec = *states[effective_end].volume;
-            appendHold(tokens, spec.value, 1);
+            appendHold(tokens, states[effective_end].departureVolume(), 1);
         }
     }
 
+    std::vector<std::size_t> paired_ramp_starts;
     // Timed tokens retain their exact authored origin, including the repeated
     // origin sample of a compact automatic ramp. Zero-time commands consume
     // no display entries, just as they consume no execution ticks.
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         if (const auto duration = tokenDuration(tokens[index])) {
+            // Hold coalescing preserves execution offsets but changes token indices.
+            if (tokens[index].find('=') != std::string::npos
+                && states[tokens.origins[index] + *duration].following_volume) {
+                paired_ramp_starts.push_back(result.playback_counts.size());
+            }
             for (std::uint32_t tick = 0; tick < *duration; ++tick)
                 result.playback_counts.push_back(tokens.origins[index] + tick);
         }
@@ -1213,7 +1278,8 @@ static MgsEnvelopeFormatResult formatMgsCompositeEnvelopeImpl(
     if (result.compiled_bytes > compiled_byte_limit) {
         std::uint32_t cutoff_count{};
         if (!allow_prefix
-            || !retainEnvelopePrefix(tokens, compiled_byte_limit, cutoff_count)) {
+            || !retainEnvelopePrefix(tokens, compiled_byte_limit, cutoff_count,
+                paired_ramp_starts)) {
             result.issues.push_back(MgsEnvelopeIssue::DefinitionLengthExceeded);
             return result;
         }

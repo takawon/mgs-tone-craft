@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "mgstc/engine/composite_envelope_compile.hpp"
+#include "mgstc/engine/composite_modulation.hpp"
 #include "mgstc/engine/composite_program_compiler.hpp"
 #include "mgstc/engine/composite_timbre.hpp"
 #include "mgstc/engine/engine_command.hpp"
 #include "mgstc/engine/engine_core.hpp"
 #include "mgstc/engine/realtime_engine_host.hpp"
+#include "mgstc/engine/mgs_composite_io.hpp"
 #include "mgstc/engine/tone_import.hpp"
 
 #include <algorithm>
@@ -27,6 +29,282 @@ namespace {
 void require(bool value, const char* message) {
     if (!value) {
         throw std::runtime_error(message);
+    }
+}
+
+using namespace mgstc::engine;
+
+CompositeLayer readSequence(const std::string& commands) {
+    const auto parsed = parseMgsComposite(
+        "@e01 = { 1,0," + commands + " }\n1 v15 @e1\n");
+    require(parsed.valid() && !parsed.timbre.layers.empty(), "sequence import failed");
+    return parsed.timbre.layers.front();
+}
+
+void requireNoEmptyLoop(const std::vector<std::uint8_t>& bytecode);
+
+struct TickTrace {
+    std::vector<int> levels;
+    std::vector<std::vector<int>> events;
+    bool operator==(const TickTrace&) const = default;
+};
+
+TickTrace traceSequence(const CompositeLayer& layer, int ticks) {
+    const auto formatted = formatMgsCompositeEnvelope(layer, 1);
+    const auto audition = compileCompositeEnvelopes(layer, {});
+    require(formatted.valid() && !formatted.bytecode.empty()
+        && formatted.bytecode == audition.volume
+        && formatted.playback_counts == audition.playback_counts,
+        "export and audition disagree");
+    SequenceEnvelopeRuntime runtime(audition.volume);
+    runtime.resetForKeyOn();
+    EventBuffer buffer(32);
+    TickTrace trace;
+    std::printf("%s :", formatted.body.c_str());
+    for (int i = 0; i < ticks; ++i) {
+        buffer.clear();
+        require(runtime.processTick(buffer) == SequenceError::None, "sequence tick failed");
+        trace.levels.push_back(runtime.volume());
+        trace.events.emplace_back();
+        std::printf(" %d[", runtime.volume());
+        for (std::size_t j = 0; j < buffer.size(); ++j) {
+            const auto& e = buffer.events()[j];
+            if (e.kind == MeaningEventKind::Volume || e.kind == MeaningEventKind::FrequencyDelta) {
+                // Reserve 100 + delta for the small pitch changes in these fixtures.
+                const int value = e.arg0 + (e.kind == MeaningEventKind::Volume ? 0 : 100);
+                trace.events.back().push_back(value);
+                std::printf("%d,", value);
+            }
+        }
+        std::printf("]");
+    }
+    std::puts("");
+    return trace;
+}
+
+TickTrace verifyRoundTrip(const std::string& body, int ticks) {
+    std::printf("%s -> ", body.c_str());
+    const auto layer = readSequence(body);
+    const auto original = traceSequence(layer, ticks);
+    const auto parsed = parseMgsComposite(
+        formatMgsCompositeEnvelope(layer, 1).definition + "\n1 v15 @e1\n");
+    require(parsed.valid() && parsed.timbre.layers.size() == 1, "export reimport failed");
+    require(traceSequence(parsed.timbre.layers.front(), ticks) == original,
+        "round trip changed tick events");
+    return original;
+}
+
+void checkRamp(const TickTrace& trace, int start, int length, int from, int to, int next) {
+    int value = from;
+    int remainder = 0;
+    for (int i = 0; i < length; ++i) {
+        require(trace.levels.at(start + i) == value, "wrong intermediate ramp level");
+        remainder += std::abs(to - from);
+        value += (to >= from ? 1 : -1) * (remainder / length);
+        remainder %= length;
+    }
+    require(value == to && trace.events.at(start + length) == std::vector<int>{to, next},
+        "wrong ramp endpoint event order");
+}
+
+void testRampEndpoints() {
+    struct Example {
+        const char* body;
+        int start, length, from, to;
+    };
+    for (const Example& example : std::array{
+        Example{"f=32.0:8", 0, 32, 0, 15},
+        Example{"0.f=32.0:8", 1, 32, 0, 15},
+        Example{"8:8.f=24.0:8", 8, 24, 8, 15},
+        Example{"0.f=16.8=16.0:8", 17, 16, 15, 8},
+        Example{"f:8.8=16.0:8", 8, 16, 15, 8}}) {
+        const auto [body, start, length, from, to] = example;
+        const int end = start + length;
+        const auto trace = verifyRoundTrip(body, end + 9);
+        if (start == 17) {
+            checkRamp(trace, 1, 16, 0, 15, 15);
+        } else {
+            for (int i = 0; i < start; ++i)
+                require(trace.levels[i] == from, "lost pre-ramp hold");
+        }
+        checkRamp(trace, start, length, from, to, 0);
+        for (int i = end; i <= end + 8; ++i)
+            require(trace.levels[i] == 0, "lost post-ramp hold");
+    }
+    const auto boundary = verifyRoundTrip("f:2.0=4.8:2.0", 10);
+    checkRamp(boundary, 2, 4, 15, 0, 8);
+    require(boundary.levels[7] == 8 && boundary.events[8] == std::vector<int>{0},
+        "boundary hold changed");
+    checkRamp(verifyRoundTrip("0.f=32.f:8", 42), 1, 32, 0, 15, 15);
+    checkRamp(verifyRoundTrip("0.f=32", 35), 1, 32, 0, 15, 15);
+    const auto chained = verifyRoundTrip("0.8=4.3:2.f=4.0:8", 16);
+    checkRamp(chained, 1, 4, 0, 8, 3);
+    checkRamp(chained, 7, 4, 3, 15, 0);
+}
+
+void testLoopRampEndpoints() {
+    for (const std::string body : {"f:8.[.8=16.]", "f:8.[.f:4.8=12.]"}) {
+        const auto control = verifyRoundTrip(body, 58);
+        const auto actual = verifyRoundTrip(body + ".0", 58);
+        require(actual == control, "post-loop volume leaked into loop");
+        auto layer = readSequence(body + ".0");
+        layer.volume_envelope.events.back().after_loop_start = true;
+        require(traceSequence(layer, 58) == control, "loop end included inner hold");
+        const bool restart = body.find("f:4") != std::string::npos;
+        for (int pass = 0; pass < 3; ++pass) {
+            checkRamp(actual, 8 + 16 * pass + (restart ? 4 : 0), restart ? 12 : 16,
+                restart || pass == 0 ? 15 : 8, 8, restart ? 15 : 8);
+        }
+    }
+    auto precise = readSequence("f:8.[.8=16.].0");
+    precise.volume_envelope.events[1].precise = true;
+    precise.pitch_envelope.events = {
+        {.kind = EnvelopeEventKind::Pitch, .value = 1, .count = 23, .after_loop_start = true}};
+    const auto repeated = traceSequence(precise, 58);
+    precise.volume_envelope.events.pop_back();
+    require(repeated == traceSequence(precise, 58), "unreachable letter changed precise loop");
+    for (int tick : {23, 39, 55}) {
+        require(repeated.events[tick] == std::vector<int>{101, 9}
+            && repeated.levels[tick + 1] == 15, "precise loop period changed");
+    }
+
+    auto reset = readSequence("0.8=4.[.f=4.0.]");
+    auto& points = reset.volume_envelope.events;
+    points.insert(points.begin() + 2, EnvelopeEvent{
+        .kind = EnvelopeEventKind::Volume, .value = 8, .count = 5, .after_loop_start = true});
+    const auto passes = traceSequence(reset, 18);
+    require(passes.events[5] == std::vector<int>{8, 8}
+        && passes.events[11] == std::vector<int>{8}, "loop lost matching reset");
+    checkRamp(passes, 6, 4, 8, 15, 0);
+    checkRamp(passes, 12, 4, 8, 15, 0);
+
+    const auto single = readSequence("[.f.]");
+    requireNoEmptyLoop(formatMgsCompositeEnvelope(single, 1).bytecode);
+    require(traceSequence(single, 3).levels == std::vector<int>{15, 15, 15},
+        "one-step loop lost wait");
+    auto loop = readSequence("0.8=4.[.3:2.5.]");
+    loop.volume_envelope.events[2].after_loop_start = true;
+    loop.pitch_envelope.events = {
+        {.kind = EnvelopeEventKind::Pitch, .value = 1, .count = 5},
+        {.kind = EnvelopeEventKind::Pitch, .value = 2, .count = 5, .after_loop_start = true}};
+    const auto trace = traceSequence(loop, 12);
+    require(trace.events[5] == std::vector<int>{8, 101, 102, 3}
+        && trace.events[8] == std::vector<int>{102, 3}
+        && trace.events[11] == trace.events[8], "loop anchor order or period changed");
+}
+
+void testEditedRampEndpoints() {
+    auto layer = readSequence("0.8=4.3");
+    layer.volume = 0;
+    auto& events = layer.volume_envelope.events;
+    auto& target = events[1];
+    target.secondary = 1;
+    target.count = events[2].count = layer.envelope_timeline.length_counts = 4;
+    target.precise = true;
+    checkRamp(traceSequence(layer, 7), 0, 4, 0, 8, 3);
+    layer.pitch_envelope.events = {
+        {.kind = EnvelopeEventKind::Pitch, .value = 1, .count = 2}};
+    const auto expanded = traceSequence(layer, 7);
+    require(expanded.levels == std::vector<int>{0, 2, 4, 6, 8, 3, 3}
+        && expanded.events[2] == std::vector<int>{101, 4}
+        && formatMgsCompositeEnvelope(layer, 1).playback_counts
+            == std::vector<std::uint32_t>{0, 1, 2, 3, 4},
+        "precise ramp expansion changed target wait or display counts");
+    target.secondary = 0;
+    const auto edited = traceSequence(layer, 8);
+    require(edited.levels == std::vector<int>{0, 0, 2, 4, 6, 8, 3, 3}
+        && edited.events[2] == std::vector<int>{101, 2},
+        "authored origin displaced an intermediate ramp sample");
+    target.secondary = 1;
+    target.precise = false;
+    const auto split = traceSequence(layer, 6);
+    require(split.events[2] == std::vector<int>{4, 101, 4}, "split order changed");
+    checkRamp(split, 2, 2, 4, 8, 3);
+    layer.pitch_envelope.events.front().count = 3;
+    require(traceSequence(layer, 5).events[3] == std::vector<int>{6, 101, 8},
+        "single-count final segment changed");
+    layer.pitch_envelope.events.clear();
+    target.count = events[2].count = layer.envelope_timeline.length_counts = 1;
+    for (int secondary : {1, 0}) {
+        target.secondary = secondary;
+        const auto formatted = formatMgsCompositeEnvelope(layer, 1);
+        require(formatted.body.find('=') == std::string::npos
+            && formatted.playback_counts == std::vector<std::uint32_t>{0, 1}
+            && traceSequence(layer, 3).levels == (secondary
+                ? std::vector<int>{8, 3, 3} : std::vector<int>{0, 8, 3}),
+            "one-count ramp timing changed");
+    }
+    target.count = events[2].count = layer.envelope_timeline.length_counts = 4;
+    checkRamp(traceSequence(layer, 7), 1, 4, 0, 8, 3);
+    // Editing a junction between consecutive imported ramps introduces
+    // an actual one-tick letter before the second ramp starts.
+    auto junction = readSequence("0.8=4.f=4.0");
+    auto& points = junction.volume_envelope.events;
+    points.insert(points.begin() + 2, EnvelopeEvent{EnvelopeEventKind::Volume, 3, 0, 5});
+    const auto joined = traceSequence(junction, 12);
+    checkRamp(joined, 1, 4, 0, 8, 3);
+    checkRamp(joined, 6, 4, 3, 15, 0);
+    points[2].value = 8;
+    const auto equal = traceSequence(junction, 12);
+    points.erase(points.begin() + 2);
+    require(equal == traceSequence(junction, 12), "redundant point delayed next ramp");
+
+    events[2].value = 8;
+    checkRamp(traceSequence(layer, 7), 1, 4, 0, 8, 8);
+    events[2].value = 3;
+    const auto automatic = target;
+    const auto normal = events[2];
+    const auto compareLast = [&](std::vector<EnvelopeEvent> group) {
+        events.resize(1);
+        events.insert(events.end(), group.begin(), group.end());
+        const auto actual = traceSequence(layer, 8);
+        events.resize(1);
+        events.push_back(group.back());
+        require(actual == traceSequence(layer, 8), "ambiguous volume group changed");
+    };
+    auto other = automatic;
+    other.value = 6;
+    compareLast({normal, automatic});
+    compareLast({normal, EnvelopeEvent{EnvelopeEventKind::Volume, 5, 0, 4}});
+    compareLast({automatic, other});
+    compareLast({automatic, normal, other});
+    compareLast({normal, automatic, normal});
+}
+
+void testRampBudgetAndModulation() {
+    for (const int prefix : {248, 249}) {
+        std::string body;
+        for (int i = 0; i < prefix; ++i) body += i % 2 ? "2." : "1.";
+        auto layer = readSequence(body + "8=4.3");
+        const auto end = static_cast<std::uint32_t>(prefix + 4);
+        layer.pitch_envelope.events = {
+            {.kind = EnvelopeEventKind::Pitch, .value = 1, .count = end}};
+        const auto original = layer.volume_envelope.events;
+        const auto formatted = formatMgsCompositeEnvelope(layer, 1);
+        require(formatted.valid() && layer.volume_envelope.events == original
+            && layer.envelope_timeline.length_counts == end + 1,
+            "budget changed author data");
+        const auto trace = traceSequence(layer, end + 2);
+        if (prefix == 248) {
+            require(!formatted.output_cutoff_count && formatted.compiled_bytes == 253
+                && trace.events[end] == std::vector<int>{8, 101, 3},
+                "complete endpoint group did not fit");
+        } else {
+            require(formatted.output_cutoff_count == 249U && formatted.compiled_bytes == 249
+                && formatted.playback_counts.size() == 249 && formatted.playback_counts.back() == 248
+                && trace.levels[end] == 1 && trace.events[end] == std::vector<int>{1},
+                "cut split ramp and endpoint group");
+        }
+    }
+    auto layer = readSequence("8:8.f=24.0:8");
+    layer.volume_modulation = {.enabled = true, .mode = ModulationMode::Oscillate,
+        .delay = 1, .depth = 1, .speed = 2, .roughness = 1};
+    const auto base = sampleCompositeVolumeLane(layer, 40);
+    const auto trace = traceSequence(layer, 40);
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        const int level = i < 8 ? 8 : i < 32 ? 8 + (i - 8) * 7 / 24 : 0;
+        require(base[i] == level && trace.levels[i] == modulationEffectiveValueAtCount(
+            layer.volume_modulation, i, level, 0, 15), "modulation lost ramp base");
     }
 }
 
@@ -417,6 +695,10 @@ void testCompileCompositeProgramRateEnvelopeRenders() {
 
 int main() {
     try {
+        testRampEndpoints();
+        testLoopRampEndpoints();
+        testEditedRampEndpoints();
+        testRampBudgetAndModulation();
         testLoopEndPitchBeforeCloseBracket();
         testOneStepVolumeLoopCompilesWithWait();
         testImportedSccBaseBelowFifteenAssignsAndRenders();
