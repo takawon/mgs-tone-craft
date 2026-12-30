@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "plugin_processor.hpp"
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 #include "plugin_editor.hpp"
 #include "plugin_editor_context.hpp"
 #include "mgstc_editor_view.hpp"
@@ -993,6 +996,11 @@ struct CompositeWavConversionTestAccess {
 namespace mgstc::plugin {
 
 struct MgstcAudioProcessorTestAccess {
+    static std::uint64_t programNoteDrops(const MgstcAudioProcessor& p) { return p.program_note_drops_.load(); }
+    static int appliedProgramIndex(const MgstcAudioProcessor& p) { return p.applied_program_index_; }
+    static std::uint64_t programFailureCount(const MgstcAudioProcessor& p) { return p.program_failure_count_.load(); }
+    static std::mutex& programCommitMutex(MgstcAudioProcessor& p) { return p.state_commit_mu_; }
+    static std::uint64_t programRequest(const MgstcAudioProcessor& p) { return p.program_request_.load(); }
     static std::optional<mgstc::app::HardwareControlResult> hardwareResult(const MgstcAudioProcessor& processor) {
         return processor.hardware_last_result_;
     }
@@ -2708,7 +2716,16 @@ void testLifecycleResetDropsPending() {
         "old reservations must not fire after prepareToPlay");
 }
 
-void testProgramResetDropsPending() {
+void waitForCurrentProgram(MgstcAudioProcessor& processor, int expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (processor.getCurrentProgram() != expected
+        && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(processor.getCurrentProgram() == expected, "valid PC reaches its confirmed playing address");
+}
+
+void testProgramChangeDropsPending() {
     MgstcAudioProcessor processor;
     loadDelayedThreeLayerProgram(processor);
     processor.prepareToPlay(48'000.0, 512);
@@ -2718,14 +2735,16 @@ void testProgramResetDropsPending() {
         juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)),
         0);
     processor.processBlock(buffer, on);
-    processor.setCurrentProgram(0);
-    require(
-        Access::scheduler(processor).pendingCount() == 0,
-        "program reset cancels pending");
+    require(Access::scheduler(processor).pendingCount() == 2,
+        "old program has two reservations before switching");
+    processor.setCurrentProgram(127);
+    waitForCurrentProgram(processor, 127);
+    processEmpty(processor, 512);
+    require(Access::scheduler(processor).pendingCount() == 0,
+        "changing to an empty address cancels pending reservations");
     processEmpty(processor, 20000);
-    require(
-        Access::noteOnCount(processor) == 0,
-        "old reservations must not fire after program reset");
+    require(Access::noteOnCount(processor) == 0,
+        "old reservations never fire after a program change");
 }
 
 std::uint64_t fnvMix(std::uint64_t hash, float sample) {
@@ -3981,10 +4000,11 @@ void testProgramAutomationTechnicalProbes() {
     parameter->removeListener(&listener);
 
     MgstcAudioProcessor current_processor;
-    require(current_processor.getNumPrograms() == 1
+    require(current_processor.getNumPrograms() == 128
         && current_processor.getCurrentProgram() == 0
-        && current_processor.getProgramName(0) == "Default",
-        "current legacy JUCE program API exposes only Default");
+        && current_processor.getProgramName(0).startsWith("P001")
+        && current_processor.getProgramName(127).startsWith("P128"),
+        "product JUCE program API exposes 128 fixed addresses and starts at P001");
     require(current_processor.getParameters().size() == 0,
         "current product processor exposes no JUCE parameters");
 
@@ -5162,6 +5182,23 @@ std::vector<float> captureHostNotePcm(
     return pcm;
 }
 
+// DAW input reclaims the committed program. Compare candidate audio using
+// editor attacks on the same physical tracks and with the same transposition.
+std::vector<float> captureAuditionPcm(MgstcAudioProcessor& processor, int frames) {
+    const auto& plan = Access::plan(processor);
+    for (const auto& layer : plan.audible_layers) {
+        const auto note = mgstc::engine::transposedMidiNote(60, layer.relative_semitones);
+        require(note && processor.editorNoteOn(plan.physicalTrack(layer, 0), *note),
+            "editor audition reaches the selected layer");
+    }
+    juce::AudioBuffer<float> buffer(2, frames);
+    juce::MidiBuffer midi;
+    processor.processBlock(buffer, midi);
+    for (const auto& layer : plan.audible_layers)
+        require(processor.editorNoteOff(plan.physicalTrack(layer, 0)), "editor release reaches the selected layer");
+    return {buffer.getReadPointer(0), buffer.getReadPointer(0) + frames};
+}
+
 double peakOf(const std::vector<float>& pcm) {
     double peak = 0.0;
     for (const auto sample : pcm) {
@@ -5589,6 +5626,247 @@ void testBankContentOperationsKeepFixedAddresses() {
     require(clear.playing_changed && !bank.entries[4]
         && !applyBankOperation(bank, BankOperation::Clear, 0, 4).changed,
         "clear playing address marks Empty; clearing Empty has no effect");
+}
+
+void testHostProgramChangeSelectsOnlyPlayingAddress() {
+    using namespace mgstc::plugin;
+    using namespace mgstc::engine;
+    auto state = std::make_unique<PluginBankStateDocument>();
+    state->bank.editing = 3;
+    state->master_volume_percent = 71;
+    state->bank.entries[0] = BankProgram::fromSound(psgOnlyTimbre(), 11);
+    state->bank.entries[3] = BankProgram::fromSound(opllOnlyTimbre(), 22);
+    state->bank.entries[127] = BankProgram::fromSound(sccOnlyTimbre(), 33);
+    state->bank.entries[3]->display_name = "Shared";
+    state->bank.entries[127]->display_name = "Shared";
+    const auto original = serializePluginState(*state);
+
+    MgstcAudioProcessor processor;
+    MgstcAudioProcessor other_instance;
+    processor.setStateInformation(original.data(), static_cast<int>(original.size()));
+    for (int index = 0; index < 128; ++index) {
+        const auto prefix = juce::String("P") + juce::String(index + 1).paddedLeft('0', 3);
+        require(processor.getProgramName(index).startsWith(prefix),
+            "program list keeps every fixed address in order, including empty entries");
+    }
+    require(processor.getProgramName(3).contains("Shared")
+        && processor.getProgramName(127).contains("Shared")
+        && processor.getProgramName(-1).isEmpty() && processor.getProgramName(128).isEmpty(),
+        "duplicate display names retain their addresses; invalid indices have no name");
+
+    processor.setCurrentProgram(127);
+    processor.setCurrentProgram(-1);
+    processor.setCurrentProgram(128);
+    waitForCurrentProgram(processor, 127);
+    require(other_instance.getCurrentProgram() == 0, "another instance keeps its initial program");
+    state->bank.playing = 127;
+    const auto selected = serializePluginState(*state);
+    require(sameBlock(stateBytes(processor), juce::MemoryBlock(selected.data(), selected.size())),
+        "PC saves the new playing address and preserves all authoring, edit selection and master data");
+    require(processor.copyPluginState().sound.name == state->bank.entries[3]->sound.name,
+        "PC keeps the editor's view on the independently selected program");
+
+    processor.prepareToPlay(48'000.0, 512);
+    processEmpty(processor, 512);
+    const auto before_note = Access::frame(processor);
+    const auto prefix_pcm = captureHostNotePcm(processor, 512);
+    require(peakOf(prefix_pcm) == 0 && Access::scheduler(processor).pendingCount() == 1,
+        "first note after prepare reserves the selected SCC sound at its own delay");
+    processEmpty(processor, 4800);
+    // r%6 at 120 BPM = 6/48 of a quarter note, or 3000 engine frames.
+    require(Access::logHas(processor, before_note + 3000, 3),
+        "selected program starts the SCC track after its authored six-step delay");
+
+    const auto compile_count = Access::stateCompileCount(processor);
+    processor.changeProgramName(127, "Renamed");
+    require(processor.getProgramName(127).startsWith("P128")
+        && processor.getProgramName(127).contains("Renamed")
+        && Access::stateCompileCount(processor) == compile_count,
+        "renaming changes the display label without recompiling the playing sound");
+    const auto renamed = processor.copyPluginBankState();
+    require(renamed->bank.entries[127]->sound.name == state->bank.entries[127]->sound.name
+        && renamed->bank.entries[3]->display_name == "Shared"
+        && renamed->bank.editing == 3 && renamed->bank.playing == 127,
+        "display label changes only the addressed program metadata");
+
+    processor.setCurrentProgram(0);
+    waitForCurrentProgram(processor, 0);
+    processEmpty(processor, 512);
+    require(layerOf(Access::plan(processor), TimbreSource::Psg) != nullptr
+        && layerOf(Access::plan(processor), TimbreSource::Scc) == nullptr,
+        "returning to P001 restores its PSG playback plan");
+    require(peakOf(captureHostNotePcm(processor, 512)) > 0.001,
+        "P001 plays again without restoring state or opening an editor");
+}
+
+void testProgramSwitchPressureAndReleases() {
+    for (const int channel : {1, 2}) {
+        MgstcAudioProcessor processor;
+        auto state = processor.copyPluginBankState();
+        state->bank.entries[1] = mgstc::engine::BankProgram::fromSound(sccOnlyTimbre(), 33);
+        auto bytes = serializePluginState(*state);
+        processor.setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+        processor.prepareToPlay(48000, 256);
+        juce::AudioBuffer<float> buffer(2, 256);
+        juce::MidiBuffer midi;
+        auto send = [&](juce::MidiMessage message) {
+            midi.addEvent(message, 0);
+            processor.processBlock(buffer, midi);
+        };
+        send(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)));
+        processor.setCurrentProgram(1);
+        waitForCurrentProgram(processor, 1);
+        send(juce::MidiMessage::noteOn(channel, 60, static_cast<juce::uint8>(100)));
+        require(Access::scheduler(processor).pendingCount() == 1, "new attack reserved");
+        if (channel == 1) {
+            send(juce::MidiMessage::noteOff(1, 60));
+            require(Access::scheduler(processor).pendingCount() == 1, "old release preserves new attack");
+        }
+        send(juce::MidiMessage::noteOff(channel, 60));
+        require(Access::scheduler(processor).pendingCount() == 0, "new release cancels new attack");
+        for (int index : {2, 3}) {
+            processor.setCurrentProgram(index);
+            waitForCurrentProgram(processor, index);
+        }
+        processor.setCurrentProgram(4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        processEmpty(processor, 256);
+        waitForCurrentProgram(processor, 4);
+        processEmpty(processor, 256);
+        require(Access::appliedProgramIndex(processor) == 4, "consumer progress releases pressure");
+    }
+}
+
+void testHostProgramChangePreservesClocksAndLatency() {
+    struct RateCase { int rate; int block_size; int latency; };
+    constexpr std::array rates{
+        RateCase{44'100, 137, 7}, RateCase{48'000, 512, 0},
+        RateCase{88'200, 251, 15}, RateCase{96'000, 256, 16},
+    };
+    for (const auto [rate, block_size, latency] : rates) {
+        MgstcAudioProcessor processor;
+        processor.prepareToPlay(rate, block_size);
+        processEmpty(processor, block_size);
+        const auto calls = Access::latencyCalls(processor);
+        for (const int index : {127, 0}) {
+            processor.setCurrentProgram(index);
+            waitForCurrentProgram(processor, index);
+            const auto host_before = Access::hostFrame(processor);
+            const auto engine_before = Access::frame(processor);
+            processEmpty(processor, block_size);
+            require(Access::hostFrame(processor) == host_before + static_cast<std::uint64_t>(block_size)
+                && Access::frame(processor) > engine_before,
+                "PC keeps the host and engine clocks running across the block boundary");
+            require(processor.getLatencySamples() == latency && Access::latencyCalls(processor) == calls,
+                "PC preserves the negotiated host latency without notifying a change");
+            require(Access::plan(processor).audible_layers.size() == (index == 0 ? 1U : 0U),
+                "each host rate applies its confirmed program at the next block");
+        }
+    }
+}
+
+void testBankOperationsApplyToPlayingProgram() {
+    using namespace mgstc::engine;
+    using namespace mgstc::plugin;
+    constexpr auto playing = 4;
+    constexpr auto editing = 8;
+    constexpr auto spare = 127;
+    auto fixture = std::make_unique<PluginBankStateDocument>();
+    fixture->bank.playing = playing;
+    fixture->bank.editing = editing;
+    fixture->bank.entries[playing] = BankProgram::fromSound(psgOnlyTimbre());
+    auto alternate = sccOnlyTimbre();
+    alternate.layers.front().start_delay_value = 0;
+    fixture->bank.entries[editing] = BankProgram::fromSound(alternate, 22);
+    fixture->bank.entries[editing]->display_name = "Alternate";
+    fixture->bank.entries[editing]->layer_id_high_water = 20;
+    fixture->bank.entries[editing]->automation[3] = {AutomationSlotKind::Tombstone, 15};
+    const auto bytes = serializePluginState(*fixture);
+
+    struct PlayHead final : juce::AudioPlayHead {
+        PositionInfo position;
+        juce::Optional<PositionInfo> getPosition() const override { return position; }
+    };
+    for (int transport : {-1, 0, 1}) {
+        PlayHead play_head;
+        play_head.position.setIsPlaying(transport == 1);
+        MgstcAudioProcessor processor;
+        if (transport >= 0) processor.setPlayHead(&play_head);
+        processor.setStateInformation(bytes.data(), static_cast<int>(bytes.size()));
+        processor.prepareToPlay(48'000.0, 512);
+        std::int64_t host_position = 0;
+        auto render = [&](bool note_on = false) {
+            play_head.position.setTimeInSamples(host_position);
+            juce::AudioBuffer<float> buffer(2, 512);
+            juce::MidiBuffer midi;
+            if (note_on)
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+            processor.processBlock(buffer, midi);
+            host_position += 512;
+            return channelPeak(buffer, 0, 512);
+        };
+        require(render(true) > 0.001, "Bank operation fixture has a sounding voice");
+        const auto compiles = Access::stateCompileCount(processor);
+        const auto before_invalid = stateBytes(processor);
+        require(!processor.applyProgramBankOperation(BankOperation::Move, playing, 128)
+            && !processor.applyProgramBankOperation(BankOperation::Overwrite, 0, playing),
+            "invalid destination and missing replacement are rejected");
+        (void)processor.applyProgramBankOperation(BankOperation::Exchange, playing, playing);
+        (void)processor.applyProgramBankOperation(BankOperation::Clear, 0, spare);
+        require(sameBlock(before_invalid, stateBytes(processor))
+            && Access::stateCompileCount(processor) == compiles && render() > 0.001,
+            "invalid and no-op operations preserve all saved data and the sounding voice");
+        require(processor.applyProgramBankOperation(BankOperation::Copy, playing, spare)
+            && processor.copyPluginBankState()->bank.entries[spare]
+            && Access::stateCompileCount(processor) == compiles && render() > 0.001,
+            "copying from the playing address changes only its destination");
+
+        require(processor.applyProgramBankOperation(BankOperation::Exchange, editing, playing),
+            "exchange the playing and editing contents");
+        auto after = processor.copyPluginBankState();
+        require(processor.getCurrentProgram() == playing && after->bank.playing == playing
+            && after->bank.editing == editing
+            && after->bank.entries[playing]->layer_id_high_water == 20
+            && after->bank.entries[playing]->automation[3].layer == 15
+            && after->bank.entries[playing]->display_name == "Alternate"
+            && processor.copyPluginState().sound.name == fixture->bank.entries[playing]->sound.name,
+            "exchange preserves the selected addresses and moves author identities and edit content");
+        render();
+        require(Access::stateCompileCount(processor) == compiles + 1
+            && Access::noteOnCount(processor) == 0,
+            "exchange recompiles exactly once and discards the old voice at the next block");
+        require(render(true) > 0.001
+            && layerOf(Access::plan(processor), TimbreSource::Scc) != nullptr,
+            "next note plays the exchanged SCC program in every transport state");
+
+        require(processor.applyProgramBankOperation(BankOperation::Move, playing, spare),
+            "move the playing program away");
+        render();
+        require(!processor.copyPluginBankState()->bank.entries[playing]
+            && processor.getCurrentProgram() == playing && render(true) == 0,
+            "move away leaves the fixed playing address empty and silent");
+
+        require(processor.applyProgramBankOperation(BankOperation::Move, spare, playing)
+            && render(true) > 0.001,
+            "move into the playing address immediately restores its sound");
+        require(processor.applyProgramBankOperation(BankOperation::Copy, editing, playing)
+            && render(true) > 0.001
+            && layerOf(Access::plan(processor), TimbreSource::Psg) != nullptr,
+            "copy into the playing address selects the new PSG contents");
+
+        require(processor.applyProgramBankOperation(BankOperation::Overwrite, 0, playing,
+                    BankProgram::fromSound(CompositeTimbre{})),
+            "overwrite playing address with an occupied zero-layer program");
+        render();
+        after = processor.copyPluginBankState();
+        require(after->bank.entries[playing] && after->bank.entries[playing]->sound.layers.empty()
+            && render(true) == 0, "zero-layer overwrite remains occupied and plays silence");
+        require(processor.applyProgramBankOperation(BankOperation::Clear, 0, playing),
+            "clear the occupied playing address");
+        require(!processor.copyPluginBankState()->bank.entries[playing]
+            && processor.getCurrentProgram() == playing && render(true) == 0,
+            "clear leaves the selected address empty and silent");
+    }
 }
 
 void testBankStateFullOccupancyAndAutomationCapacity() {
@@ -8905,7 +9183,7 @@ void testCompositeWavCandidateAudition() {
         require(plan.audible_layers.size() == 1
                 && plan.audible_layers.front().source == mgstc::engine::TimbreSource::Scc
                 && plan.audible_layers.front().relative_semitones == candidate.layers.front().relative_semitones,
-            "host MIDI uses the candidate's layers and transposition before Apply");
+            "editor audition uses the candidate's layers and transposition before Apply");
         require(EditorAccess::scheduled(editor) == 1 && EditorAccess::startsAndStopsShiftedEqually(editor, 1000.0)
             && !EditorAccess::waveAuditionPending(editor), "initial candidate selection starts the existing one-second note audition");
         WavAccess::stopPreview(content);
@@ -8921,11 +9199,11 @@ void testCompositeWavCandidateAudition() {
         EditorAccess::release(editor, 72, onset + 25.0);
         require(EditorAccess::startsAndStopsShiftedEqually(editor, 25.0),
             "candidate audition preserves layer delays and key release timing");
-        require(peakOf(captureHostNotePcm(processor, 8192)) > 0.001,
-            "actual DAW MIDI input sounds the temporary candidate through EngineCore");
+        require(peakOf(captureAuditionPcm(processor, 8192)) > 0.001,
+            "editor MIDI input sounds the temporary candidate through EngineCore");
         require(sameAuthoringSound(EditorAccess::sound(editor), before) && EditorAccess::historySize(editor) == history_before
                 && sameBlock(saved_state, stateBytes(processor)),
-            "candidate keyboard and host MIDI audition preserve authoring data, Undo and serialized Plugin State");
+            "candidate keyboard and editor audition preserve authoring data, Undo and serialized Plugin State");
         auto selected_list = valid;
         auto alternate_tone = candidate; alternate_tone.layers.front().relative_semitones += 7;
         selected_list.retained_candidates = {{candidate, {}, {}, 1}, {alternate_tone, {}, {}, 2}};
@@ -8935,9 +9213,9 @@ void testCompositeWavCandidateAudition() {
             "alternate selection restarts the existing one-second audition with a clean note lifetime");
         require(sameAuthoringSound(EditorAccess::wavePreview(editor), alternate_tone)
             && ProcessorAccess::plan(processor).audible_layers.front().relative_semitones == alternate_tone.layers.front().relative_semitones
-            && peakOf(captureHostNotePcm(processor, 8192)) > 0.001
+            && peakOf(captureAuditionPcm(processor, 8192)) > 0.001
             && EditorAccess::historySize(editor) == history_before && sameBlock(saved_state, stateBytes(processor)),
-            "alternate selection changes actual host MIDI plan/audio without changing Undo or Plugin State");
+            "alternate selection changes actual audition plan/audio without changing Undo or Plugin State");
         WavAccess::selectCandidate(content, 0); processEmpty(processor, 512);
         require(!WavAccess::accept(content, {}, {}) && !WavAccess::accept(content, valid, pcm, true),
             "failed or cancelled reconversion is not a candidate replacement");
@@ -9932,10 +10210,10 @@ void testEnvelopePatchSlideTransactions() {
         "whole preview and commit use the identical partial transformation");
     require(sameAuthoringSound(preview.workingTimbre(),before) && sameBlock(before_state,stateBytes(preview_processor))
         && EditorAccess::historySize(preview)==history, "envelope preview preserves authoring, history and Plugin State");
-    const auto preview_pcm=captureHostNotePcm(preview_processor,8192);
-    const auto applied_pcm=captureHostNotePcm(apply_processor,8192);
+    const auto preview_pcm=captureAuditionPcm(preview_processor,8192);
+    const auto applied_pcm=captureAuditionPcm(apply_processor,8192);
     require(peakOf(preview_pcm)>0.001 && hashPcm(preview_pcm)==hashPcm(applied_pcm),
-        "whole preview PCM exactly matches committed PCM under identical host MIDI and engine conditions");
+        "whole preview PCM exactly matches committed PCM under identical editor attacks and engine conditions");
     const auto committed=applied.workingTimbre();
     require(committed.layers[0]==before.layers[0] && committed.layers[1]==before.layers[1]
         && committed.layers[2].volume_envelope==before.layers[2].volume_envelope
@@ -10174,6 +10452,8 @@ void testToneLibrarySessionFallback() {
             "partial startup snapshot cannot overwrite rows that failed to load");
 }
 
+#include "vst3_program_metrics.inc"
+
 }  // namespace
 
 int main() {
@@ -10280,7 +10560,12 @@ int main() {
         testAllNotesOffCancelsPending();
         testAllSoundOffCancelsPending();
         testLifecycleResetDropsPending();
-        testProgramResetDropsPending();
+        testProgramChangeDropsPending();
+        testHostProgramChangeSelectsOnlyPlayingAddress();
+        testProgramSwitchPressureAndReleases();
+        testHostProgramChangePreservesClocksAndLatency();
+        testBankOperationsApplyToPlayingProgram();
+        testVst3ProgramMetrics();
         testProgramAutomationTechnicalProbes();
         testOverdueMappedEventsKeepOrderAndDoNotStick();
         testExactFrameStillConsumedAndFutureStaysQueued();

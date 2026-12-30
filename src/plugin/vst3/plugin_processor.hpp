@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -64,7 +65,11 @@ public:
 
     int getNumPrograms() override;
     int getCurrentProgram() override;
-    void setCurrentProgram(int index) override;
+    void setCurrentProgram(int index) noexcept override;
+    // Non-audio, after confirmation by the caller. Addresses never follow content.
+    [[nodiscard]] bool applyProgramBankOperation(
+        mgstc::engine::BankOperation operation, std::size_t source, std::size_t destination,
+        std::optional<mgstc::engine::BankProgram> replacement = std::nullopt);
     const juce::String getProgramName(int index) override;
     void changeProgramName(int index, const juce::String& newName) override;
 
@@ -75,7 +80,7 @@ public:
     [[nodiscard]] PluginStateDocument copyPluginState() const;
     [[nodiscard]] std::unique_ptr<PluginBankStateDocument> copyPluginBankState() const;
     [[nodiscard]] std::pair<bool, std::vector<std::uint64_t>> copyEditingIdentity() const;
-    enum class StateNoticeKind : std::uint8_t { MissingData, Rejected, Partial, SaveFailed, OpllBaseCompleted, Count };
+    enum class StateNoticeKind : std::uint8_t { MissingData, Rejected, Partial, SaveFailed, OpllBaseCompleted, AuditionBusy, AuditionOffline, Count };
     struct StateNotice {
         StateNoticeKind kind{};
         std::uint64_t generation{};
@@ -147,6 +152,7 @@ public:
         std::uint8_t note,
         bool commit_scc,
         bool commit_opll);
+    [[nodiscard]] std::string editorAuditionBlockReason() const;
     [[nodiscard]] bool editorRestoreCommittedProgram();
     [[nodiscard]] const mgstc::engine::SccWaveform&
     editorSharedScc() const noexcept;
@@ -226,6 +232,7 @@ private:
     struct MappedMidiEvent {
         std::uint64_t engine_frame{};
         MappedMidiType type{MappedMidiType::NoteOn};
+        std::uint8_t channel{1};
         std::uint8_t midi_note{};
     };
 
@@ -237,8 +244,22 @@ private:
 
     void applyMidiMessage(const juce::MidiMessage& message) noexcept;
     void applyMappedEvent(const MappedMidiEvent& event) noexcept;
-    void noteOn(std::uint8_t midi_note) noexcept;
-    void noteOff(std::uint8_t midi_note) noexcept;
+    void noteOn(std::uint8_t midi_note, int channel) noexcept;
+    void startHostNote(std::uint8_t midi_note, int channel) noexcept;
+    void serviceWaitingNotes() noexcept;
+    bool rejectAudition();
+    bool programPending() const noexcept;
+    struct WaitingNote {
+        std::uint64_t frame;
+        std::uint64_t restore;
+        std::uint8_t program, note, channel;
+    };
+    std::array<WaitingNote, 128> waiting_notes_{};
+    std::size_t waiting_count_{};
+    std::atomic<std::uint64_t> program_note_drops_{0}, host_restore_epoch_{0};
+    std::atomic<bool> daw_busy_{false};
+    std::array<bool, 3> plan_audition_{};
+    void noteOff(std::uint8_t midi_note, int channel) noexcept;
     void stopVoice(std::uint8_t voice, bool hard) noexcept;
     void stopTrack(std::uint8_t track, bool hard) noexcept;
     void startVoice(std::uint8_t voice, std::uint8_t midi_note) noexcept;
@@ -250,6 +271,14 @@ private:
     void allSoundOff() noexcept;
     void resetPlaybackState(bool hard_stop) noexcept;
     void resetProgramState() noexcept;
+    enum class CommitMode : std::uint8_t;
+    void serviceProgramRequestLocked() noexcept;
+    bool commitPluginStateLocked(
+        PluginStateDocument document, CommitMode mode, bool polyphonic,
+        std::uint8_t* voice_capacity, bool host_restore,
+        std::unique_ptr<PluginBankStateDocument> restored_bank, bool restore_playback_only,
+        std::optional<std::uint64_t> request = {},
+        std::optional<mgstc::engine::BankOperationResult> operation = {});
     void renderTo(
         juce::AudioBuffer<float>& buffer,
         int start_frame,
@@ -328,7 +357,7 @@ private:
     [[nodiscard]] std::uint8_t pickPlanSlot() const noexcept;
     [[nodiscard]] std::uint8_t queuePlaybackPlan(
         mgstc::engine::ProgramEdit& edit, mgstc::engine::CompositePlaybackPlan plan,
-        std::uint64_t silence_epoch, int master_percent, bool mute_for_repair = false);
+        std::uint64_t silence_epoch, int master_percent, bool mute_for_repair = false, bool temporary = false);
     void publishPlaybackPlan(std::uint8_t index) noexcept;
     void poseAsAudioThreadForTest() noexcept;
     void clearAudioThreadForTest() noexcept;
@@ -346,6 +375,22 @@ private:
     mutable std::mutex background_tasks_mu_;
     // Serializes non-audio program producers; processBlock never takes it.
     std::mutex state_commit_mu_;
+    // The wrapper may call from process(). Only a scalar crosses to the producer.
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> program_request_{0}, program_failure_count_{0};
+    std::atomic<std::uint64_t> consumer_progress_{0};
+    std::uint64_t retry_after_progress_{};
+    unsigned program_retries_{};
+    bool program_busy_{};
+    std::atomic<int> current_program_{0};
+    std::uint64_t handled_program_request_{};
+    std::jthread program_worker_;
+    std::array<int, 3> plan_program_indices_{};
+    int applied_program_index_{};
+    std::array<std::uint16_t, 128> held_notes_{};
+    std::array<std::uint8_t, 128 * 16> retired_notes_{};
+    std::array<std::uint64_t, 3> plan_switch_epochs_{};
+    std::uint64_t switch_epoch_{};
     std::vector<std::shared_ptr<mgstc::app::EditorBackgroundTask>> background_tasks_;
     std::weak_ptr<mgstc::app::OpllConversionReservation> opll_conversion_;
     bool background_tasks_shutdown_{};
@@ -364,6 +409,7 @@ private:
     bool applied_authoring_mute_{}; // Audio consumer only.
     std::uint64_t publication_epoch_{};
     std::uint8_t applied_plan_{0};
+    std::uint64_t consumed_plan_epoch_{};
     mutable std::mutex state_mu_{};
     std::unique_ptr<PluginBankStateDocument> bank_state_{std::make_unique<PluginBankStateDocument>()};
     // Retain the identity of an initial draft undone back to an Empty slot.
@@ -416,7 +462,13 @@ private:
     std::uint64_t copy_ns_{};
 
     bool editor_shared_program_active_{false};
-    std::atomic<bool> editor_runtime_program_temporary_{false};
+    std::atomic<std::uint64_t> editor_runtime_program_temporary_{0};
+    std::atomic<std::uint64_t> preview_stop_epoch_{0};
+    std::uint8_t committed_plan_{};
+    // Producer only. A pending preview may become the identical accepted sound.
+    std::optional<mgstc::engine::CompositeTimbre> preview_sound_;
+    bool preview_polyphonic_{};
+    std::array<std::uint8_t, 3> plan_return_{};
     // Epoch of the earliest playback plan that may use this target, then percent.
     std::atomic<std::uint64_t> master_target_{100};
     int applied_master_percent_{100};

@@ -70,6 +70,18 @@ void testProgramCommandWaitsForMatchingPublication() {
     require(host.pendingCommandCount() == 2, "earlier publication must not activate newer engine");
     require(host.servicePublishedProgram(2), "service matching publication");
     require(host.pendingCommandCount() == 0, "matching publication releases queued commands");
+
+    auto promoted = host.beginProgramEdit();
+    const auto accepted_slot = promoted.slot;
+    auto preview = host.beginProgramEdit();
+    require(host.submitProgram(promoted, {}, 3, true)
+            && host.submitProgram(preview, {}, 4, true), "two queued previews");
+    require(host.servicePublishedProgram(4, 3) && host.resumeCommittedProgram(),
+        "return from second preview to first promoted program");
+    auto free_a = host.beginProgramEdit();
+    auto free_b = host.beginProgramEdit();
+    require(free_a.valid() && free_b.valid() && free_a.slot != accepted_slot && free_b.slot != accepted_slot,
+        "the promoted program remains active after the later preview releases its slot");
 }
 
 void testRealtimeNoteOnRendersWithoutSpscNoteCommands() {

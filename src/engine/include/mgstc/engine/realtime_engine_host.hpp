@@ -79,7 +79,12 @@ public:
     [[nodiscard]] bool submitProgram(
         ProgramEdit& edit,
         ProgramAudition audition = {},
-        std::uint64_t publication_epoch = 0) noexcept;
+        std::uint64_t publication_epoch = 0, bool temporary = false) noexcept;
+    [[nodiscard]] bool resumeCommittedProgram() noexcept;
+    // Called by the consumer before any command service in this block.
+    void setDawPriority(bool busy) noexcept { daw_priority_.store(busy, std::memory_order_release); }
+    bool takeAuditionActivity() noexcept { return audition_activity_.exchange(false); }
+    [[nodiscard]] bool dawPriority() const noexcept { return daw_priority_.load(std::memory_order_acquire); }
     [[nodiscard]] bool discardProgramEdit(
         ProgramEdit& edit) noexcept;
 
@@ -183,7 +188,7 @@ public:
     void servicePendingControlCommands() noexcept;
     // Commands tagged by the plugin may activate only after its paired plan
     // has been acquired by the single consumer.
-    [[nodiscard]] bool servicePublishedProgram(std::uint64_t epoch) noexcept;
+    [[nodiscard]] bool servicePublishedProgram(std::uint64_t epoch, std::uint64_t committed_epoch = 0) noexcept;
 
     // Audio thread only. Renders the active program. Does not touch the
     // control SPSC.
@@ -296,6 +301,7 @@ private:
     };
 
     SpscQueue<EngineCommand, kCommandCapacity> commands_{};
+    std::uint64_t confirmed_publication_epoch_{};
     std::uint64_t allowed_publication_epoch_{}; // guarded by RealtimeAccess
     SpscQueue<EngineNotice, kNoticeCapacity> notices_{};
     std::unique_ptr<SpscQueue<OpllScopeFrame, kOpllScopeCapacity>>
@@ -320,6 +326,10 @@ private:
     std::atomic<OutputControlError> output_control_error_{OutputControlError::None};
     std::string output_error_;
     std::uint8_t active_program_{};
+    // Consumer only. Keep the committed slot unavailable to the producer
+    // during a temporary preview, so incoming MIDI can resume immediately.
+    std::uint8_t parked_program_{0xff};
+    std::atomic<bool> daw_priority_{false}, audition_activity_{false};
     MixerGains current_gains_{};
     std::array<ActiveGuideNote, RuntimeSession::kTrackCount>
         active_guide_notes_{};

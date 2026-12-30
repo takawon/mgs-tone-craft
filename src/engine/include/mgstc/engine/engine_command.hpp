@@ -28,6 +28,8 @@ struct EngineCommand {
     std::uint32_t scope_track_mask{};
     std::uint64_t output_note_token{};
     std::uint64_t publication_epoch{};
+    bool temporary_program{};
+    bool editor_audition{};
 
     [[nodiscard]] static EngineCommand noteOn(
         std::uint8_t track,

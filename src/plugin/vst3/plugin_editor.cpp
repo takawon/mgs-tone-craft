@@ -204,6 +204,12 @@ void MgstcAudioProcessorEditor::showPendingStateNotice() {
     using Kind = MgstcAudioProcessor::StateNoticeKind;
     juce::String message;
     switch (notice->kind) {
+    case Kind::AuditionBusy:
+        message = juce::String::fromUTF8("このトラックでDAWの音が鳴っているか、発音予約があるため試聴できません。音が止まってから再試行してください。");
+        break;
+    case Kind::AuditionOffline:
+        message = juce::String::fromUTF8("オフライン書き出し中は試聴できません。");
+        break;
     case Kind::MissingData:
         message = juce::String::fromUTF8("プロジェクトにMGSTCの保存データがありません。現在の状態を保持しました。");
         break;
@@ -246,7 +252,8 @@ void MgstcAudioProcessorEditor::showPendingStateNotice() {
     const juce::Component::SafePointer<MgstcAudioProcessorEditor> safe(this);
     state_notice_dialog_ = juce::AlertWindow::showScopedAsync(juce::MessageBoxOptions()
         .withIconType(juce::MessageBoxIconType::WarningIcon)
-        .withTitle(juce::String::fromUTF8("MGSTC プロジェクト状態"))
+        .withTitle(juce::String::fromUTF8(notice->kind == Kind::AuditionBusy || notice->kind == Kind::AuditionOffline
+            ? "MGSTC 試聴" : "MGSTC プロジェクト状態"))
         .withMessage(message)
         .withButton(juce::MessageBoxButtonOptions{"OK", 1}.withPreferredAction())
         .withAssociatedComponent(this),

@@ -232,6 +232,12 @@ private:
                 ? std::optional<std::uint64_t>(self_.acknowledged_restore_revision_)
                 : std::nullopt;
 
+            if (request.restore_committed) {
+                result.ok = self_.processor_.editorRestoreCommittedProgram();
+                result.voice_capacity = mgstc::engine::compositeVoiceCapacity(
+                    mgstc::engine::audibleLayerCounts(*request.timbre));
+                return result;
+            }
             result.ok = request.temporary
                 ? self_.processor_.previewEditorComposite(
                     *request.timbre, request.polyphonic, capacity, revision,

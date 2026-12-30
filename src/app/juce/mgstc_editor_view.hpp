@@ -7723,6 +7723,7 @@ private:
         request.polyphonic = performance_keyboard_.polyphonic();
         const bool library_preview = import_preview_saved_.has_value()
             || library_manager_saved_timbre_.has_value();
+        request.restore_committed = temporary_restore;
         request.temporary = temporary_restore || wave_conversion_preview_.has_value()
             || manual_y_preview_timbre_.has_value() || library_preview;
         request.library = &timbre_library_;

@@ -124,6 +124,7 @@ struct CompositeAuditionRequest {
     bool polyphonic{true};
     bool temporary{false};
     bool reserve_restore_slot{false};
+    bool restore_committed{false};
     const mgstc::engine::TimbreLibrary* library{};
 };
 

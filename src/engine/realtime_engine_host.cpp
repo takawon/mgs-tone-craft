@@ -274,7 +274,7 @@ ProgramEdit RealtimeEngineHost::beginProgramEdit() {
 bool RealtimeEngineHost::submitProgram(
     ProgramEdit& edit,
     ProgramAudition audition,
-    std::uint64_t publication_epoch) noexcept {
+    std::uint64_t publication_epoch, bool temporary) noexcept {
     NotePitch pitch{};
     if (!edit.valid()
         || edit.slot >= kProgramSlotCount
@@ -299,6 +299,7 @@ bool RealtimeEngineHost::submitProgram(
         audition.track,
         audition.midi_note);
     command.publication_epoch = publication_epoch;
+    command.temporary_program = temporary;
     if (audition.retrigger) command.output_note_token = mamidi_->captureNoteToken();
     if (!commands_.tryPush(command)) {
         slot.state.store(
@@ -820,6 +821,10 @@ void RealtimeEngineHost::loadProgram(
         return;
     }
 
+    if (command.temporary_program && daw_priority_.load(std::memory_order_acquire)) {
+        incoming.state.store(ProgramSlotState::Free, std::memory_order_release);
+        return;
+    }
     static_cast<void>(incoming.engine.setGains(current_gains_));
     incoming.engine.setOpllScopeEnabled(opllScopeEnabled());
     applyOutputRouting(incoming.engine);
@@ -835,9 +840,16 @@ void RealtimeEngineHost::loadProgram(
     incoming.engine.setScopeSelection(0, scope_selection_context_);
     allNotesStopped();
     incoming.state.store(ProgramSlotState::Active, std::memory_order_release);
-    programs_[previous].state.store(
-        ProgramSlotState::Free,
-        std::memory_order_release);
+    if (command.temporary_program && parked_program_ == 0xff) {
+        parked_program_ = previous;
+    } else {
+        programs_[previous].state.store(ProgramSlotState::Free, std::memory_order_release);
+    }
+    if (!command.temporary_program && parked_program_ != 0xff) {
+        if (parked_program_ != active_program_)
+            programs_[parked_program_].state.store(ProgramSlotState::Free, std::memory_order_release);
+        parked_program_ = 0xff;
+    }
 
     if (command.retrigger
         && !incoming.engine.queueNoteOn(
@@ -852,6 +864,15 @@ void RealtimeEngineHost::loadProgram(
         .command = command.type,
         .generation = command.generation,
     });
+}
+
+bool RealtimeEngineHost::resumeCommittedProgram() noexcept {
+    RealtimeAccess access(*this);
+    if (!access || parked_program_ == 0xff) return false;
+    auto& slot = programs_[parked_program_];
+    slot.state.store(ProgramSlotState::Pending, std::memory_order_release);
+    loadProgram(EngineCommand::loadProgram(parked_program_, slot.generation.load(), false, 0, 60));
+    return true;
 }
 
 bool RealtimeEngineHost::hasPendingProgramLoad() const noexcept {
@@ -932,12 +953,19 @@ void RealtimeEngineHost::applyPendingCommands() noexcept {
     while (commands_.tryPopIf(command, [this](const EngineCommand& next) noexcept {
         return next.publication_epoch <= allowed_publication_epoch_;
     })) {
+        if (command.editor_audition) {
+            if (daw_priority_.load(std::memory_order_acquire)) continue;
+            if (command.type == EngineCommandType::NoteOn)
+                audition_activity_.store(true, std::memory_order_release);
+        }
         switch (command.type) {
         case EngineCommandType::SetScopeSelection:
             scope_ui_context_ = command.generation;
             selectScope(command.scope_track_mask, command.generation);
             break;
         case EngineCommandType::LoadProgram:
+            if (command.publication_epoch && command.publication_epoch == confirmed_publication_epoch_)
+                command.temporary_program = false;
             loadProgram(command);
             break;
         case EngineCommandType::NoteOn:
@@ -990,9 +1018,12 @@ void RealtimeEngineHost::servicePendingControlCommands() noexcept {
     applyPendingCommands();
 }
 
-bool RealtimeEngineHost::servicePublishedProgram(std::uint64_t epoch) noexcept {
+bool RealtimeEngineHost::servicePublishedProgram(std::uint64_t epoch, std::uint64_t committed_epoch) noexcept {
     RealtimeAccess access(*this);
     if (!access) return false;
+    // A preview can follow a promoted candidate before either is consumed.
+    // Match that candidate even when the newest publication is temporary.
+    confirmed_publication_epoch_ = committed_epoch;
     allowed_publication_epoch_ = std::max(allowed_publication_epoch_, epoch);
     applyRealtimePolicy(programs_[active_program_].engine);
     applyPendingCommands();

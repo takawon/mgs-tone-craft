@@ -312,6 +312,7 @@ if(WIN32)
             GIT_PROGRESS TRUE
         )
         FetchContent_MakeAvailable(JUCE)
+        include(tools/cmake/mgstc_juce_vst3_program_change.cmake)
         # Keep the codec set from JUCE 8.0.15 for MGSTC and its tests.
         target_compile_definitions(juce_graphics INTERFACE JUCE_USE_WEBP=0)
         target_compile_definitions(juce_audio_formats INTERFACE
@@ -551,6 +552,13 @@ endif()
 if(MGSTC_BUILD_TESTS)
     enable_testing()
     if(TARGET mgstc_vst3)
+        add_executable(mgstc_vst3_program_change_tests tests/cpp/vst3_program_change_tests.cpp)
+        target_link_libraries(mgstc_vst3_program_change_tests PRIVATE juce::juce_vst3_headers)
+        target_compile_features(mgstc_vst3_program_change_tests PRIVATE cxx_std_20)
+        add_dependencies(mgstc_vst3_program_change_tests mgstc_vst3_VST3)
+        add_test(NAME mgstc_vst3_program_change_tests
+            COMMAND mgstc_vst3_program_change_tests "$<TARGET_FILE:mgstc_vst3_VST3>")
+
         # Reuse the product's shared code and JUCE objects for UI integration tests.
         function(mgstc_add_shared_ui_test target source)
             add_executable(${target} ${source})
