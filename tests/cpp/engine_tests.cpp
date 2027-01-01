@@ -1425,6 +1425,249 @@ void testRuntimeSccRateEnvelopeKeepsGateDuringRelease() {
     REQUIRE_EQ(session.writes()[0].value > 0, true);
 }
 
+// Check the physical register, including zero writes that a silence-only test misses.
+void requireRuntimeRateVolume(
+    const RuntimeSession& session, std::uint8_t track, std::uint8_t expected) {
+    const bool psg = track < 3;
+    int matches = 0;
+    for (const auto& write : session.writes()) {
+        if (write.track != track || write.reason != WriteReason::Volume) {
+            continue;
+        }
+        REQUIRE_EQ(write.chip, psg ? ChipId::Psg : ChipId::Scc);
+        REQUIRE_EQ(write.port, psg ? 0 : 2);
+        REQUIRE_EQ(write.address, psg ? 8 + track : track - 3);
+        REQUIRE_EQ(write.value, expected);
+        ++matches;
+    }
+    REQUIRE_EQ(matches, 1);
+}
+
+void testRuntimeRateReleaseQuiescesGatedTracks() {
+    constexpr RateEnvelopeDefinition envelope{
+        .attack_level = 255, .sustain_level = 255, .release_rate = 64,
+    };
+    for (const auto track : {std::uint8_t{0}, std::uint8_t{3}}) {
+        RuntimeSession gated(16, 32);
+        RuntimeSession reference(16, 32);
+        gated.gateUntilNoteOn();
+        for (auto* session : {&gated, &reference}) {
+            REQUIRE_EQ(session->setRateEnvelope(track, envelope, 15), true);
+            if (track == 0) {
+                REQUIRE_EQ(session->setTrackSoftwareLfo(track,
+                    {.enabled = true, .delay = 0, .depth = 20, .speed = 0, .roughness = 8}), true);
+            } else {
+                REQUIRE_EQ(session->setTrackPitchSweep(track, {.enabled = true, .value = 140}), true);
+            }
+        }
+
+        const auto tick_both = [&] {
+            REQUIRE_EQ(gated.processTick().ok(), true);
+            REQUIRE_EQ(reference.processTick().ok(), true);
+            REQUIRE_EQ(std::ranges::equal(gated.writes(), reference.writes()), true);
+        };
+        for (std::uint64_t generation = 1; generation <= 2; ++generation) {
+            REQUIRE_EQ(gated.hasRealtimeWork(), false);
+            for (auto* session : {&gated, &reference}) {
+                REQUIRE_EQ(session->queueNoteOn(track, 60), true);
+            }
+            tick_both();
+            REQUIRE_EQ(gated.noteStartGeneration(track), generation);
+            tick_both();
+            requireRuntimeRateVolume(gated, track, 15);
+
+            for (auto* session : {&gated, &reference}) {
+                REQUIRE_EQ(session->queueKeyOff(track), true);
+            }
+            for (const auto volume : {11, 7, 3, 0}) {
+                REQUIRE_EQ(gated.hasRealtimeWork(), true);
+                tick_both();
+                requireRuntimeRateVolume(gated, track, static_cast<std::uint8_t>(volume));
+                REQUIRE_EQ(gated.hasRealtimeWork(), volume != 0);
+            }
+            for (int idle_tick = 0; idle_tick < 3; ++idle_tick) {
+                REQUIRE_EQ(gated.processTick().ok(), true);
+                REQUIRE_EQ(gated.writes().empty(), true);
+                REQUIRE_EQ(gated.hasRealtimeWork(), false);
+                REQUIRE_EQ(reference.processTick().ok(), true);
+                requireRuntimeRateVolume(reference, track, 0);
+            }
+        }
+    }
+}
+
+void testRuntimeRateReleaseSharedPsgWrites() {
+    for (const auto target : {std::uint8_t{0}, std::uint8_t{1}}) {
+        const auto writer = static_cast<std::uint8_t>(1 - target);
+        RuntimeSession session(16, 32);
+        session.gateUntilNoteOn();
+        REQUIRE_EQ(session.setRateEnvelope(target, {255, 0, 0, 255, 0, 255}, 15), true);
+        const auto address = static_cast<std::uint8_t>(8 + target);
+        const auto value = static_cast<std::uint8_t>(target == 0 ? 16 : 15);
+        REQUIRE_EQ(session.setSequenceEnvelope(writer, {0x11, address, value, 0x0F}), true);
+        REQUIRE_EQ(session.queueNoteOn(target, 60), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.queueKeyOff(target), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        requireRuntimeRateVolume(session, target, 0);
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+
+        REQUIRE_EQ(session.queueNoteOn(writer, 64), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(std::ranges::any_of(session.writes(), [&](const RegisterWrite& write) {
+            return write.reason == WriteReason::EnvelopeY && write.address == address
+                && write.value == value && write.track == writer;
+        }), true);
+        if (writer < target) {
+            requireRuntimeRateVolume(session, target, 0);
+        } else {
+            REQUIRE_EQ(std::ranges::none_of(session.writes(), [&](const RegisterWrite& write) {
+                return write.track == target;
+            }), true);
+        }
+        REQUIRE_EQ(session.queueKeyOff(writer), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        if (writer > target) requireRuntimeRateVolume(session, target, 0);
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.writes().empty(), true);
+    }
+}
+
+void testRuntimeRateReleaseRetriesDiscardedTick() {
+    RuntimeSession session(16, 32);
+    session.gateUntilNoteOn();
+    REQUIRE_EQ(session.setRateEnvelope(0, {255, 0, 0, 255, 0, 255}, 15), true);
+    REQUIRE_EQ(session.setSequenceEnvelope(1, {0x11, 16, 15, 0x0F}), true);
+    REQUIRE_EQ(session.queueNoteOn(0, 60), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.queueKeyOff(0), true);
+    REQUIRE_EQ(session.queueNoteOn(1, 60), true);
+    const auto failed = session.processTick();
+    REQUIRE_EQ(failed.track, 1);
+    REQUIRE_EQ(failed.map_error, MapError::InvalidRegister);
+    requireRuntimeRateVolume(session, 0, 0);
+    REQUIRE_EQ(session.forceMuteTrack(1), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    requireRuntimeRateVolume(session, 0, 0);
+    REQUIRE_EQ(session.hasRealtimeWork(), false);
+}
+
+void testRuntimeRateReleaseWaitsForPhaseAndInternalZero() {
+    constexpr std::uint8_t track = 0;
+    RuntimeSession session(16, 32);
+    session.gateUntilNoteOn();
+    const auto check_tick = [&](std::uint8_t volume, bool busy) {
+        REQUIRE_EQ(session.processTick().ok(), true);
+        requireRuntimeRateVolume(session, track, volume);
+        REQUIRE_EQ(session.hasRealtimeWork(), busy);
+    };
+
+    // An early key-off is pending until the first tick entered in Sustain.
+    REQUIRE_EQ(session.setRateEnvelope(track, {
+        .attack_rate = 128, .decay_rate = 64, .sustain_level = 64, .release_rate = 64,
+    }), true);
+    REQUIRE_EQ(session.queueNoteOn(track, 60), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.queueKeyOff(track), true);
+    for (const auto volume : {15, 11, 7, 4}) {
+        check_tick(static_cast<std::uint8_t>(volume), true);
+    }
+    check_tick(0, false);
+
+    // Both levels quantize to zero. RR=0 only completes at actual level zero.
+    for (const auto sustain : {std::uint8_t{7}, std::uint8_t{0}}) {
+        session.resetForKeyOn();
+        REQUIRE_EQ(session.setRateEnvelope(track, {
+            .attack_level = 255, .decay_rate = 255, .sustain_level = sustain,
+        }), true);
+        REQUIRE_EQ(session.queueNoteOn(track, 60), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        check_tick(0, true);
+        check_tick(0, true);
+        REQUIRE_EQ(session.queueKeyOff(track), true);
+        check_tick(0, sustain > 0);
+        if (sustain > 0) {
+            check_tick(0, true);
+            REQUIRE_EQ(session.forceMuteTrack(track), true);
+            REQUIRE_EQ(session.hasRealtimeWork(), true);
+            check_tick(0, false);
+        }
+        session.resetForKeyOn();
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.writes().empty(), true);
+    }
+}
+
+void testRuntimeRateReleasePreservesOtherSccChannels() {
+    RuntimeSession session(16, 32);
+    session.gateUntilNoteOn();
+    constexpr RateEnvelopeDefinition envelope{
+        .attack_level = 255, .sustain_level = 255, .release_rate = 64,
+    };
+    constexpr std::uint8_t releasing = 3;
+    constexpr std::uint8_t held = 4;
+    for (const auto track : {releasing, held}) {
+        REQUIRE_EQ(session.setRateEnvelope(track, envelope), true);
+        REQUIRE_EQ(session.queueNoteOn(track, 60), true);
+    }
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.queueKeyOff(releasing), true);
+    for (const auto volume : {11, 7, 3, 0}) {
+        REQUIRE_EQ(session.processTick().ok(), true);
+        requireRuntimeRateVolume(session, releasing, static_cast<std::uint8_t>(volume));
+        requireRuntimeRateVolume(session, held, 15);
+        REQUIRE_EQ(session.hasRealtimeWork(), true);
+        REQUIRE_EQ(std::ranges::none_of(session.writes(), [](const RegisterWrite& write) {
+            return write.chip == ChipId::Scc && write.port == 3;
+        }), true);
+    }
+
+    // Starting a third voice exposes the retained two gate bits in the shared mask.
+    REQUIRE_EQ(session.queueNoteOn(5, 64), true);
+    REQUIRE_EQ(session.hasRealtimeWork(), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(std::ranges::none_of(session.writes(), [](const RegisterWrite& write) {
+        return write.track == releasing;
+    }), true);
+    requireRuntimeRateVolume(session, held, 15);
+    REQUIRE_EQ(std::ranges::any_of(session.writes(), [](const RegisterWrite& write) {
+        return write.chip == ChipId::Scc && write.port == 3 && write.value == 0x07;
+    }), true);
+
+    REQUIRE_EQ(session.forceMuteTrack(held), true);
+    REQUIRE_EQ(session.forceMuteTrack(5), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(session.hasRealtimeWork(), false);
+}
+
+void testRuntimeRateReleaseKeepsPsgHardwareEnvelopeBusy() {
+    RuntimeSession session(16, 32);
+    session.gateUntilNoteOn();
+    REQUIRE_EQ(session.setRateEnvelope(0, {
+        .attack_level = 255, .sustain_level = 255, .release_rate = 64,
+    }), true);
+    REQUIRE_EQ(session.selectPsgHardwareEnvelope(0, 10), true);
+    REQUIRE_EQ(session.queuePsgHardwareEnvelopePeriod(0, 0x1234), true);
+    REQUIRE_EQ(session.queueNoteOn(0, 60), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+    REQUIRE_EQ(std::ranges::any_of(session.writes(), [](const RegisterWrite& write) {
+        return write.chip == ChipId::Psg && write.address == 8 && write.value == 0x10;
+    }), true);
+    REQUIRE_EQ(session.processTick().ok(), true);
+
+    REQUIRE_EQ(session.queueKeyOff(0), true);
+    for (int tick = 0; tick < 6; ++tick) {
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.hasRealtimeWork(), true);
+        REQUIRE_EQ(session.writes().empty(), true);
+    }
+}
+
 void testRuntimePsgSequenceKeyOffStaysSilent() {
     RuntimeSession session(16, 32);
     REQUIRE_EQ(
@@ -12635,6 +12878,12 @@ int main(int argc, char** argv) {
 #endif
         {"RuntimeSccKeyMaskPreservesOtherChannels", testRuntimeSccKeyMaskPreservesOtherChannels},
         {"RuntimeSccRateEnvelopeKeepsGateDuringRelease", testRuntimeSccRateEnvelopeKeepsGateDuringRelease},
+        {"RuntimeRateReleaseQuiescesGatedTracks", testRuntimeRateReleaseQuiescesGatedTracks},
+        {"RuntimeRateReleaseSharedPsgWrites", testRuntimeRateReleaseSharedPsgWrites},
+        {"RuntimeRateReleaseRetriesDiscardedTick", testRuntimeRateReleaseRetriesDiscardedTick},
+        {"RuntimeRateReleaseWaitsForPhaseAndInternalZero", testRuntimeRateReleaseWaitsForPhaseAndInternalZero},
+        {"RuntimeRateReleasePreservesOtherSccChannels", testRuntimeRateReleasePreservesOtherSccChannels},
+        {"RuntimeRateReleaseKeepsPsgHardwareEnvelopeBusy", testRuntimeRateReleaseKeepsPsgHardwareEnvelopeBusy},
         {"RuntimePsgSequenceKeyOffStaysSilent", testRuntimePsgSequenceKeyOffStaysSilent},
         {"AuditionGateSuppressesEnvelopeUntilNoteOn", testAuditionGateSuppressesEnvelopeUntilNoteOn},
         {"RuntimeOpllKeyOnAndOffRegisters", testRuntimeOpllKeyOnAndOffRegisters},

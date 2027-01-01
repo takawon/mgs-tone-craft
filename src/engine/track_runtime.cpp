@@ -102,13 +102,18 @@ SequenceError TrackRuntime::processTick(EventBuffer& output) {
     return SequenceError::None;
 }
 
+bool TrackRuntime::rateReleaseComplete() const noexcept {
+    const auto* rate = std::get_if<RateEnvelopeRuntime>(&envelope_);
+    return rate && rate->phase() == RatePhase::Release && rate->level() == 0;
+}
+
 EnvelopePlaybackPosition TrackRuntime::playbackPosition() const noexcept {
     if (const auto* sequence = std::get_if<SequenceEnvelopeRuntime>(&envelope_))
         return sequence->playbackPosition();
     if (const auto* composite = std::get_if<CompositeSequenceRuntime>(&envelope_))
         return composite->playbackPosition();
     if (const auto* rate = std::get_if<RateEnvelopeRuntime>(&envelope_)) {
-        if (rate->tick() == 0 || (rate->phase() == RatePhase::Release && rate->level() == 0))
+        if (rate->tick() == 0 || rateReleaseComplete())
             return {};
         return {static_cast<std::uint32_t>(rate->tick() - 1), true};
     }

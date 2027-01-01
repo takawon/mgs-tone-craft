@@ -84,6 +84,51 @@ void testProgramCommandWaitsForMatchingPublication() {
         "the promoted program remains active after the later preview releases its slot");
 }
 
+void testRateReleaseHostLifetime() {
+    using namespace mgstc::engine;
+    auto host = std::make_unique<RealtimeEngineHost>();
+    auto edit = host->beginProgramEdit();
+    require(edit.valid() && edit.engine->session().setRateEnvelope(0, {255, 0, 0, 255, 0, 64}),
+        "prepare software release");
+    require(host->submitProgram(edit), "submit software release");
+    host->servicePendingControlCommands();
+    host->setOpllScopeEnabled(true);
+    auto frame = std::make_unique<OpllScopeFrame>();
+    std::array<float, 1600> pcm{};
+    auto tick = [&] {
+        require(host->renderAudio(pcm).ok(), "render rate envelope tick");
+        require(host->pollLatestOpllScope(*frame), "capture note generation");
+    };
+    std::uint64_t generation = 0;
+    auto release = [&] {
+        require(host->realtimeNoteOn(0, 60), "rate note on");
+        tick();
+        tick();
+        require(frame->track_note_generation[0] > generation && peakOf(pcm) > 0.001,
+            "new rate note must have a fresh generation and audible PCM");
+        generation = frame->track_note_generation[0];
+        require(host->realtimeNoteOff(0), "rate note off");
+        tick();
+        require(host->hasRealtimeWork(), "unfinished release must remain busy");
+    };
+    release();
+    tick();
+    tick();
+    tick();
+    require(!host->hasRealtimeWork(), "natural rate release must finish");
+    release();
+    require(host->realtimeSilenceTrack(0) && host->hasRealtimeWork(), "mute still pending");
+    tick();
+    require(!host->hasRealtimeWork(), "force mute must clear release work");
+    release();
+    host->realtimeStop();
+    require(!host->hasRealtimeWork(), "stop and hard reset must clear release work");
+    release();
+    CompositePlaybackPlan plan;
+    loadDefaultProgram(*host, plan);
+    require(!host->hasRealtimeWork(), "program switch must not inherit release work");
+}
+
 void testRealtimeNoteOnRendersWithoutSpscNoteCommands() {
     using namespace mgstc::engine;
     RealtimeEngineHost host;
@@ -353,6 +398,7 @@ void testScopeRequestsRemainNonblockingAndRejectPreviousCaptureLifetime() {
 int main() {
     try {
         testProgramCommandWaitsForMatchingPublication();
+        testRateReleaseHostLifetime();
         testRealtimeNoteOnRendersWithoutSpscNoteCommands();
         testRealtimeNoteOnDoesNotAffectPriorSamples();
         testTwoHostsDoNotShareNoteState();

@@ -161,6 +161,7 @@ private:
     std::array<bool, kTrackCount> track_opll_sustain_{};
     std::array<PendingKey, kTrackCount> pending_keys_{};
     std::array<bool, kTrackCount> audition_track_running_{};
+    std::array<bool, 3> retired_psg_rate_{};
     std::array<bool, kTrackCount> force_mute_pending_{};
     std::array<bool, kTrackCount> sequence_faulted_{};
     std::array<bool, kTrackCount> sequence_key_off_{};

@@ -47,6 +47,7 @@ bool RuntimeSession::setSequenceEnvelope(
     if (track >= kTrackCount) {
         return false;
     }
+    if (track < 3) retired_psg_rate_[track] = false;
     return tracks_[track].setSequenceEnvelope(std::move(bytecode));
 }
 
@@ -59,6 +60,7 @@ bool RuntimeSession::setCompositeSequenceEnvelopes(
     if (track >= kTrackCount) {
         return false;
     }
+    if (track < 3) retired_psg_rate_[track] = false;
     return tracks_[track].setCompositeSequenceEnvelopes(
         std::move(volume_bytecode),
         std::move(pitch_bytecode),
@@ -73,6 +75,7 @@ bool RuntimeSession::setRateEnvelope(
     if (track >= kTrackCount) {
         return false;
     }
+    if (track < 3) retired_psg_rate_[track] = false;
     return tracks_[track].setRateEnvelope(definition, track_volume);
 }
 
@@ -80,6 +83,7 @@ bool RuntimeSession::clearTrack(std::uint8_t track) noexcept {
     if (track >= kTrackCount) {
         return false;
     }
+    if (track < 3) retired_psg_rate_[track] = false;
     tracks_[track].clear();
     track_detune_[track] = 0;
     track_micro_detune_[track] = 0;
@@ -212,6 +216,7 @@ bool RuntimeSession::selectPsgHardwareEnvelope(
     if (!psg_modes_[track].selectHardware(psg_hardware_, shape)) {
         return false;
     }
+    retired_psg_rate_[track] = false;
     tracks_[track].setTrackVolume(15);
     return true;
 }
@@ -291,6 +296,7 @@ bool RuntimeSession::forceMuteTrack(std::uint8_t track) noexcept {
 
 void RuntimeSession::gateUntilNoteOn() noexcept {
     audition_gated_ = true;
+    retired_psg_rate_.fill(false);
     audition_track_running_.fill(false);
     force_mute_pending_.fill(false);
     sequence_faulted_.fill(false);
@@ -326,6 +332,7 @@ void RuntimeSession::resetForKeyOn() noexcept {
     key_off_decay_progress_.fill(0);
     key_off_decay_volume_.fill(0);
     pending_keys_.fill(PendingKey::None);
+    retired_psg_rate_.fill(false);
     audition_track_running_.fill(false);
     force_mute_pending_.fill(false);
     sequence_faulted_.fill(false);
@@ -336,6 +343,7 @@ void RuntimeSession::resetForKeyOn() noexcept {
 TickResult RuntimeSession::processTick() {
     writes_.clear();
     mapper_.beginTick();
+    std::array<bool, 8> release_finished{};
 
     if (psg_period_pending_) {
         const auto map_error = psg_hardware_.setPeriod(
@@ -362,6 +370,7 @@ TickResult RuntimeSession::processTick() {
         }
         if (force_mute_pending_[track]) {
             force_mute_pending_[track] = false;
+            if (track < 3) retired_psg_rate_[track] = false;
             key_off_decay_active_[track] = false;
             key_off_decay_progress_[track] = 0;
             if (track < 8) {
@@ -413,6 +422,26 @@ TickResult RuntimeSession::processTick() {
             audition_track_running_[track] = false;
             pending_keys_[track] = PendingKey::None;
             continue;
+        }
+        if (track < 3 && retired_psg_rate_[track]) {
+            if (pending_keys_[track] == PendingKey::On) {
+                retired_psg_rate_[track] = false;
+            } else if (!psg_modes_[track].hardwareEnabled()) {
+                // A sibling's y write can reopen R8-R10. Restore only the
+                // displaced zero at this track's original place in the tick.
+                pending_keys_[track] = PendingKey::None;
+                if (audition_track_running_[track] || (mapper_.psgMirror()[8 + track] & 0x1F)) {
+                    audition_track_running_[track] = true;
+                    const auto error = mapper_.mapMeaningEvent(
+                        track, MeaningEvent{tick_, MeaningEventKind::RateVolume, 0, 0},
+                        tick_, writes_);
+                    if (error != MapError::None) {
+                        return {tick_, track, SequenceError::None, error};
+                    }
+                    release_finished[track] = true;
+                }
+                continue;
+            }
         }
         if (audition_gated_
             && !audition_track_running_[track]
@@ -802,9 +831,29 @@ TickResult RuntimeSession::processTick() {
                     return {tick_, track, SequenceError::None, lfo_error};
                 }
             }
+            // Preserve the final tick's volume and pitch writes before retiring.
+            // Hardware PSG envelopes ignore RateVolume, so zero cannot retire them.
+            if (audition_gated_ && track < 8
+                && (track >= 3 || !psg_modes_[track].hardwareEnabled())
+                && runtime.rateReleaseComplete()) {
+                release_finished[track] = true;
+            }
         }
     }
 
+    // EngineCore discards the entire write batch on a later mapping error.
+    // A later PSG y write takes precedence until the next tick.
+    if (audition_gated_) {
+        for (std::uint8_t track = 0; track < release_finished.size(); ++track) {
+            if (release_finished[track]) {
+                audition_track_running_[track] = false;
+                if (track < 3) retired_psg_rate_[track] = true;
+            }
+            if (track < 3 && retired_psg_rate_[track] && (mapper_.psgMirror()[8 + track] & 0x1F)) {
+                audition_track_running_[track] = true;
+            }
+        }
+    }
     const TickResult result{tick_, 0, SequenceError::None, MapError::None};
     ++tick_;
     return result;

@@ -54,6 +54,8 @@ public:
         return !std::holds_alternative<std::monostate>(envelope_);
     }
 
+    [[nodiscard]] bool rateReleaseComplete() const noexcept;
+
     [[nodiscard]] bool rateEnvelope() const noexcept {
         return std::holds_alternative<RateEnvelopeRuntime>(envelope_);
     }

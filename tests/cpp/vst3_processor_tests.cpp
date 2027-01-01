@@ -10454,6 +10454,103 @@ void testToneLibrarySessionFallback() {
 
 #include "vst3_program_metrics.inc"
 
+// Render the product's normal MIDI and editor preview paths at the native rate.
+void testRateReleaseAllowsAudition() {
+    using namespace mgstc::engine;
+    using mgstc::plugin::PluginStateDocument;
+    const auto pcm = createProgramMetricPcm();
+    for (const auto source : {TimbreSource::Psg, TimbreSource::Scc}) {
+        for (const bool stopped_transport : {false, true}) {
+            ProgramMetricHost host;
+            auto& processor = host.processor;
+            if (stopped_transport) {
+                host.play_head.position.setIsPlaying(false);
+                processor.setPlayHead(&host.play_head);
+            }
+            PluginStateDocument document;
+            document.sound = source == TimbreSource::Psg ? psgOnlyTimbre() : sccOnlyTimbre();
+            auto& layer = document.sound.layers.front();
+            layer.start_delay_value = 0;
+            layer.volume = 15;
+            layer.volume_envelope.kind = EnvelopeKind::Rate;
+            layer.volume_envelope.rate = {
+                .tone_mode = 1,
+                .attack_level = 255,
+                .sustain_level = 255,
+                .release_rate = 64,
+            };
+            require(processor.replacePluginState(std::move(document)), "load rate release Program");
+            host.prepare();
+
+            host.noteOn();
+            double held_peak = 0.0;
+            // At 48 kHz eight 256-frame callbacks span more than two 60 Hz ticks.
+            for (int block = 0; block < 8; ++block)
+                held_peak = std::max(held_peak, host.render());
+            require(held_peak > 0.001 && Access::noteOnCount(processor) == 1
+                    && !processor.editorAuditionBlockReason().empty(),
+                "the DAW note is audible and excludes audition before NoteOff");
+
+            host.noteOff();
+            const double release_peak = host.render();
+            // Confirm the release remains occupied after crossing the first release tick.
+            double release_tail_peak = 0.0;
+            for (int block = 0; block < 4; ++block) {
+                release_tail_peak = std::max(release_tail_peak, host.render());
+                require(!processor.editorAuditionBlockReason().empty(),
+                    "DAW rate release excludes audition after NoteOff");
+            }
+            require(release_tail_peak > 0.001
+                    && !processor.editorPlayPcmPreview(pcm, 0, pcm->mono_samples.size(), 1.0f)
+                    && !processor.editorAuditionBlockReason().empty(),
+                "audition is refused with a reason during the audible rate release");
+
+            // RR64 takes four ticks to reach zero. Allow one additional tick for
+            // alignment to the note event and buffer boundary.
+            int blocks_after_off = 5;
+            while (blocks_after_off < 16 && !processor.editorAuditionBlockReason().empty()) {
+                host.render();
+                ++blocks_after_off;
+            }
+            require(processor.editorAuditionBlockReason().empty(),
+                "completed rate release stops blocking audition within five ticks");
+            require(processor.editorPlayPcmPreview(pcm, 0, pcm->mono_samples.size(), 1.0f),
+                "the editor accepts PCM audition in the first idle callback after DAW rate release");
+            const double audition_peak = host.render();
+            require(audition_peak > 0.2, "the admitted PCM audition actually sounds");
+            processor.editorStopPcmPreview();
+
+            // The synth DC blocker can decay after the chip volume reaches zero.
+            for (int block = 0; block < 128; ++block) host.render();
+            const double silent_peak = host.render();
+            require(silent_peak < 1e-5 && Access::scheduler(processor).pendingCount() == 0,
+                "the released DAW note is silent after the filter tail and has no pending layer");
+            require(processor.editorPlayPcmPreview(pcm, 0, pcm->mono_samples.size(), 1.0f)
+                    && host.render() > 0.2,
+                "restart PCM audition before testing DAW resumption");
+
+            host.noteOn();
+            host.render();
+            require(Access::noteOnCount(processor) == 2 && !processor.editorAuditionBlockReason().empty(),
+                "a new DAW NoteOn reclaims the released track and restores the audition conflict");
+            // NoteOn can be between 60 Hz ticks. Read a full block after the
+            // next tick without waiting for the 4096-frame PCM preview to end.
+            for (int block = 0; block < 3; ++block) host.render();
+            const double resumed_peak = host.render();
+            const auto* samples = host.buffer.getReadPointer(0);
+            const auto [low, high] = std::minmax_element(samples, samples + host.buffer.getNumSamples());
+            require(resumed_peak > 0.001 && *high - *low > 0.001f,
+                "the resumed DAW note produces a varying waveform after the constant PCM preview");
+
+            std::printf("rate_release_audition chip=%s transport=%s held=%f release_first=%f "
+                        "release_tail=%f frames_until_idle=%d silent=%f audition=%f resumed=%f\n",
+                source == TimbreSource::Psg ? "PSG" : "SCC", stopped_transport ? "stopped" : "unknown",
+                held_peak, release_peak, release_tail_peak, blocks_after_off * 256,
+                silent_peak, audition_peak, resumed_peak);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -10566,6 +10663,7 @@ int main() {
         testHostProgramChangePreservesClocksAndLatency();
         testBankOperationsApplyToPlayingProgram();
         testVst3ProgramMetrics();
+        testRateReleaseAllowsAudition();
         testProgramAutomationTechnicalProbes();
         testOverdueMappedEventsKeepOrderAndDoNotStick();
         testExactFrameStillConsumedAndFutureStaysQueued();
