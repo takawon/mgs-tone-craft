@@ -1024,6 +1024,7 @@ bool MgstcAudioProcessor::renderEngineFramesToInterleaved(
             ++render_audio_calls_;
             result = engine_.renderAudio(interleaved.subspan(out, floats));
         }
+        reconcileSequenceFaults();
         const int produced = static_cast<int>(
             std::min(result.frames, static_cast<std::size_t>(chunk)));
         if (produced > 0) {
@@ -1170,16 +1171,21 @@ void MgstcAudioProcessor::startVoice(
     std::array<std::int8_t, mgstc::engine::RuntimeSession::kTrackCount> scope_tracks{};
     scope_tracks.fill(-1);
     std::uint32_t scope_mask{};
+    const auto faulted = engine_.realtimeSequenceFaultMask();
     for (const auto& binding : activePlan().audible_layers) {
         const auto track = activePlan().physicalTrack(binding, voice);
         if (binding.layer_index < scope_tracks.size() && validPhysicalTrack(track)
+            && (faulted & (std::uint32_t{1} << track)) == 0
             && mgstc::engine::transposedMidiNote(midi_note, binding.relative_semitones)) {
             scope_tracks[binding.layer_index] = static_cast<std::int8_t>(track);
             scope_mask |= 1U << track;
         }
     }
-    engine_.realtimeSetScopeSelection(scope_mask,
-        (std::uint64_t{1} << 63U) | ++daw_scope_selection_serial_, scope_tracks, midi_note);
+    // Preserve the previous capture on a fault-only retrigger.
+    if (scope_mask != 0 || faulted == 0) {
+        engine_.realtimeSetScopeSelection(scope_mask,
+            (std::uint64_t{1} << 63U) | ++daw_scope_selection_serial_, scope_tracks, midi_note);
+    }
     for (const auto& binding : activePlan().audible_layers) {
         const auto note = mgstc::engine::transposedMidiNote(
             midi_note, binding.relative_semitones);
@@ -1193,10 +1199,7 @@ void MgstcAudioProcessor::startVoice(
         const auto delay_frames =
             delayMillisecondsToEngineFrames(binding.start_delay_ms);
         if (delay_frames == 0) {
-            opll_silence_due_[track] = 0;
-            static_cast<void>(engine_.realtimeNoteOn(track, *note));
-            track_state_[track] = TrackLayerState::Active;
-            recordNoteOn(track, *note);
+            startLayer(track, *note);
             continue;
         }
         auto due = engine_frame_position_;
@@ -1224,11 +1227,36 @@ void MgstcAudioProcessor::fireDueLayers(std::uint64_t frame) noexcept {
         if (track_state_[event.physical_track] != TrackLayerState::Pending) {
             continue;
         }
-        static_cast<void>(
-            engine_.realtimeNoteOn(event.physical_track, event.midi_note));
-        opll_silence_due_[event.physical_track] = 0;
-        track_state_[event.physical_track] = TrackLayerState::Active;
-        recordNoteOn(event.physical_track, event.midi_note);
+        startLayer(event.physical_track, event.midi_note);
+    }
+}
+
+void MgstcAudioProcessor::startLayer(
+    std::uint8_t track, std::uint8_t midi_note) noexcept {
+    if (!engine_.realtimeNoteOn(track, midi_note)) {
+        // takeDueAt already removed the event. A rejected retrigger can
+        // also leave a previously accepted active note on the track.
+        if (track_state_[track] == TrackLayerState::Pending) {
+            track_state_[track] = TrackLayerState::Inactive;
+        }
+        return;
+    }
+    opll_silence_due_[track] = 0;
+    track_state_[track] = TrackLayerState::Active;
+    recordNoteOn(track, midi_note);
+}
+
+void MgstcAudioProcessor::reconcileSequenceFaults() noexcept {
+    // Read the program just rendered by the single audio consumer.
+    // Publication resets layer state before the next program starts.
+    const auto faulted = engine_.realtimeSequenceFaultMask();
+    if (faulted == 0) return;
+    for (std::uint8_t track = 0; track < track_state_.size(); ++track) {
+        if ((faulted & (std::uint32_t{1} << track)) == 0) continue;
+        opll_silence_due_[track] = 0;
+        if (track_state_[track] == TrackLayerState::Active) {
+            track_state_[track] = TrackLayerState::Inactive;
+        }
     }
 }
 
@@ -1290,6 +1318,7 @@ void MgstcAudioProcessor::renderTo(
                     scratch_.data(),
                     static_cast<std::size_t>(chunk) * 2));
         }
+        reconcileSequenceFaults();
         const int produced = static_cast<int>(
             std::min(result.frames, static_cast<std::size_t>(chunk)));
         {

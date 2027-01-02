@@ -40,6 +40,12 @@ struct RenderResult {
     }
 };
 
+// Runs on the render thread when a tick first latches one or more faults.
+struct SequenceFaultObserver {
+    void* context{};
+    void (*notify)(void*, std::uint32_t, SpectrumCapture*) noexcept{};
+};
+
 struct OpllScopeFrame {
     static constexpr std::size_t kSampleCount = 800;
     // Display metadata; physical PCM remains in its native chip units.
@@ -160,7 +166,9 @@ public:
     }
 
     [[nodiscard]] RenderResult render(
-        std::span<float> interleaved_stereo, SpectrumCapture* capture = nullptr) noexcept;
+        std::span<float> interleaved_stereo,
+        SpectrumCapture* capture = nullptr,
+        SequenceFaultObserver observer = {}) noexcept;
 
     // Set only while editing an inactive program; physical voices map to UI channels.
     void setSpectrumChannelMap(const SpectrumChannelMap& map) noexcept { spectrum_channel_map_ = map; }

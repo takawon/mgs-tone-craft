@@ -19,6 +19,7 @@
 #include <mutex>
 #include <memory>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -127,6 +128,186 @@ void testRateReleaseHostLifetime() {
     CompositePlaybackPlan plan;
     loadDefaultProgram(*host, plan);
     require(!host->hasRealtimeWork(), "program switch must not inherit release work");
+}
+
+void testSequenceFaultRejectsNotesWithoutDisturbingOtherTracks() {
+    using namespace mgstc::engine;
+    constexpr std::uint8_t faulty_track = 0;
+    constexpr std::uint8_t healthy_track = 1;
+    constexpr auto faulty_mask = 1U << faulty_track;
+    constexpr auto healthy_mask = 1U << healthy_track;
+    constexpr std::uint64_t scope_context = 17;
+    constexpr int repeated_requests = 3;
+
+    for (const bool queued : {false, true}) {
+        auto host = std::make_unique<RealtimeEngineHost>();
+        auto reference = std::make_unique<RealtimeEngineHost>();
+        auto load = [](RealtimeEngineHost& target, bool faulty) {
+            auto edit = target.beginProgramEdit();
+            require(edit.valid(), "reserve sequence fault test program");
+            auto& session = edit.engine->session();
+            require(session.setSequenceEnvelope(faulty_track,
+                        faulty ? std::vector<std::uint8_t>{0x0F, 0x40, 0x60}
+                               : std::vector<std::uint8_t>{0x40, 0x0F, 0x60})
+                    && session.setSequenceEnvelope(healthy_track, {0x40, 0x0F, 0x60}),
+                "configure a one-tick audible fault and a valid sustain loop");
+            require(target.submitProgram(edit), "queue sequence fault test program");
+            target.servicePendingControlCommands();
+            target.setOpllScopeEnabled(true);
+        };
+        load(*host, true);
+        load(*reference, false);
+        require(host->setScopeSelection(faulty_mask | healthy_mask, scope_context)
+                && reference->setScopeSelection(healthy_mask, scope_context),
+            "select tracks before starting notes");
+        host->servicePendingControlCommands();
+        reference->servicePendingControlCommands();
+
+        std::array<float, 1600> pcm{};
+        std::array<float, 1600> reference_pcm{};
+        auto scope = std::make_unique<OpllScopeFrame>();
+        auto reference_scope = std::make_unique<OpllScopeFrame>();
+        auto render_pair = [&] {
+            const auto result = host->renderAudio(pcm);
+            const auto reference_result = reference->renderAudio(reference_pcm);
+            require(result.ok() && reference_result.ok()
+                    && result.frames == 800 && reference_result.frames == 800
+                    && result.tick_result.tick == reference_result.tick_result.tick,
+                "isolated sequence fault must preserve the healthy track's audio clock");
+            require(host->pollLatestOpllScope(*scope)
+                    && reference->pollLatestOpllScope(*reference_scope),
+                "the other track must keep producing scope frames");
+            require(scope->physical_samples[healthy_track] == reference_scope->physical_samples[healthy_track],
+                "isolated sequence fault changed the healthy track's waveform");
+            require(std::ranges::any_of(scope->physical_samples[healthy_track],
+                        [](float sample) { return std::abs(sample) > 0.001F; }),
+                "healthy track comparison must contain audible PCM");
+            return result.tick_result.tick;
+        };
+        require(host->realtimeNoteOn(healthy_track, 67) && reference->realtimeNoteOn(healthy_track, 67),
+            "start the healthy sustain loop on both hosts");
+        if (queued) {
+            require(host->submit(EngineCommand::noteOn(faulty_track, 60)), "queue the first faulting note");
+            host->servicePendingControlCommands();
+        } else {
+            require(host->realtimeNoteOn(faulty_track, 60), "accept the first note before the sequence faults");
+        }
+        render_pair();
+        const double attack_peak = peakOf(pcm);
+        require(!host->realtimeSequenceFaulted(faulty_track)
+                && scope->captured_track_mask == (faulty_mask | healthy_mask)
+                && scope->track_note_generation[faulty_track] != 0
+                && std::ranges::any_of(scope->physical_samples[faulty_track],
+                    [](float sample) { return std::abs(sample) > 0.001F; }),
+            "the faulting track must have audible PCM and capture before it reaches the empty loop");
+        const auto healthy_generation = scope->track_note_generation[healthy_track];
+        const auto program_generation = scope->program_generation;
+
+        const auto fault_tick = render_pair();
+        require(host->realtimeSequenceFaulted(faulty_track)
+                && !host->realtimeSequenceFaulted(healthy_track) && host->hasRealtimeWork(),
+            "sequence fault must latch only the failed track and preserve healthy work");
+        const auto require_healthy_scope = [&] {
+            require(scope->captured_track_mask == healthy_mask
+                    && scope->track_note_generation[faulty_track] == 0
+                    && scope->track_note_generation[healthy_track] == healthy_generation
+                    && scope->guide_track == healthy_track && scope->guide_note == 67 && scope->note_active,
+                "failed track retained scope or guide state, or changed the healthy generation");
+            require(std::ranges::all_of(scope->physical_samples[faulty_track],
+                        [](float sample) { return sample == 0.0F; }),
+                "failed track must have no captured PCM");
+        };
+        require_healthy_scope();
+        for (int repeat = 0; repeat < repeated_requests; ++repeat) {
+            if (queued) {
+                require(host->submit(EngineCommand::noteOn(faulty_track, 72))
+                        && host->submit(EngineCommand::noteOff(faulty_track))
+                        && host->submit(EngineCommand::silenceTrack(faulty_track)),
+                    "enqueue requests for a faulted track");
+                host->servicePendingControlCommands();
+                require(host->pendingCommandCount() == 0, "faulted commands did not drain");
+            } else {
+                require(!host->realtimeNoteOn(faulty_track, 72), "direct NoteOn retried a latched sequence");
+                require(host->realtimeNoteOff(faulty_track) && host->realtimeSilenceTrack(faulty_track),
+                    "faulted NoteOff and SilenceTrack must be idempotent");
+            }
+            render_pair();
+            require_healthy_scope();
+        }
+
+        EngineNotice notice{};
+        int fault_notices = 0;
+        int rejected_notices = 0;
+        while (host->pollNotice(notice)) {
+            if (notice.type == EngineNoticeType::ProgramActivated) continue;
+            require(notice.track == faulty_track && notice.generation == program_generation
+                    && notice.sequence_error == SequenceError::InstructionBudgetExceeded,
+                "fault diagnostic lost track, program generation, or sequence error");
+            if (notice.type == EngineNoticeType::TrackSequenceFault) {
+                ++fault_notices;
+            } else if (notice.type == EngineNoticeType::CommandRejected && notice.command == EngineCommandType::NoteOn) {
+                ++rejected_notices;
+            } else {
+                require(false, "unexpected notice during isolated sequence fault");
+            }
+        }
+        require(fault_notices == 1 && rejected_notices == repeated_requests,
+            "expected one sequence fault and exactly one diagnostic for each rejected note");
+
+        require(host->realtimeNoteOff(healthy_track) && reference->realtimeNoteOff(healthy_track),
+            "stop the healthy notes");
+        for (int tick = 0; tick < 24; ++tick) {
+            require(host->renderAudio(pcm).ok() && reference->renderAudio(reference_pcm).ok(),
+                "render after all tracks stop");
+        }
+        require(!host->hasRealtimeWork() && host->realtimeSequenceFaulted(faulty_track),
+            "the fault must not prolong the healthy note's key-off");
+        // The 3.4 Hz DC blocker also has a tail on the unfaulted reference.
+        // Drain scope like the UI so that the next Program can publish frames.
+        for (int tick = 0; tick < 16; ++tick) {
+            require(host->renderAudio(pcm).ok() && reference->renderAudio(reference_pcm).ok(),
+                "render the filter tail");
+            static_cast<void>(host->pollLatestOpllScope(*scope));
+        }
+        const double idle_peak = peakOf(pcm);
+        std::printf("fault_idle peak=%.10f reference=%.10f busy=%d fault=%d\n",
+            idle_peak, peakOf(reference_pcm), host->hasRealtimeWork(), host->realtimeSequenceFaulted(faulty_track));
+        require(idle_peak < 0.00001 && peakOf(reference_pcm) < 0.00001 && !host->hasRealtimeWork()
+                && host->realtimeSequenceFaulted(faulty_track),
+            "faulted requests must leave no audio or pending work after the healthy note stops");
+
+        require(host->submit(EngineCommand::hardReset()), "queue explicit reset");
+        host->servicePendingControlCommands();
+        require(!host->realtimeSequenceFaulted(faulty_track)
+                && host->realtimeNoteOn(faulty_track, 60),
+            "hard reset must allow a fresh note for this program");
+        require(host->renderAudio(pcm).ok() && peakOf(pcm) > 0.001
+                && host->renderAudio(pcm).ok() && host->realtimeSequenceFaulted(faulty_track)
+                && !host->hasRealtimeWork(),
+            "the reset program must fault again only when its sequence reaches the empty loop");
+
+        load(*host, false);
+        require(host->setScopeSelection(faulty_mask, scope_context + 1), "select the recovered track");
+        host->servicePendingControlCommands();
+        require(host->realtimeNoteOn(faulty_track, 60)
+                && host->renderAudio(pcm).ok() && host->pollLatestOpllScope(*scope),
+            "reloaded program must produce PCM and a new scope frame");
+        const double recovery_peak = peakOf(pcm);
+        require(recovery_peak > 0.001 && scope->program_generation != program_generation
+                && scope->captured_track_mask == faulty_mask && scope->note_active
+                && scope->track_note_generation[faulty_track] > healthy_generation
+                && !host->realtimeSequenceFaulted(faulty_track),
+            "a healthy replacement program did not start a fresh note");
+        require(host->pollNotice(notice) && notice.type == EngineNoticeType::TrackSequenceFault
+                && notice.generation != scope->program_generation,
+            "late diagnostics must be attributable to the earlier program lifetime");
+        std::printf("sequence_fault_host path=%s tick=%llu attack=%f idle=%f recovered=%f "
+                    "faults=%d rejected=%d preserved_scope=0x%x program=%llu recovered_program=%llu\n",
+            queued ? "SPSC" : "direct", static_cast<unsigned long long>(fault_tick),
+            attack_peak, idle_peak, recovery_peak, fault_notices, rejected_notices, healthy_mask,
+            static_cast<unsigned long long>(program_generation),
+            static_cast<unsigned long long>(scope->program_generation));
+    }
 }
 
 void testRealtimeNoteOnRendersWithoutSpscNoteCommands() {
@@ -399,6 +580,7 @@ int main() {
     try {
         testProgramCommandWaitsForMatchingPublication();
         testRateReleaseHostLifetime();
+        testSequenceFaultRejectsNotesWithoutDisturbingOtherTracks();
         testRealtimeNoteOnRendersWithoutSpscNoteCommands();
         testRealtimeNoteOnDoesNotAffectPriorSamples();
         testTwoHostsDoNotShareNoteState();

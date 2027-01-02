@@ -996,6 +996,27 @@ struct CompositeWavConversionTestAccess {
 namespace mgstc::plugin {
 
 struct MgstcAudioProcessorTestAccess {
+    static void publishSequenceFaultFixture(MgstcAudioProcessor& processor,
+        const mgstc::engine::CompositeTimbre& sound) {
+        using namespace mgstc::engine;
+        auto edit = processor.engine_.beginProgramEdit();
+        CompositePlaybackPlan plan;
+        if (!edit.valid() || !compileCompositeProgram(*edit.engine, sound, {}, &plan)) {
+            throw std::runtime_error("could not compile sequence fault fixture");
+        }
+        // Inject the waitless loop after authoring validation, then use the
+        // actual processor publication path for the resulting Program.
+        const auto track = plan.physicalTrack(0, 0);
+        if (!edit.engine->session().setSequenceEnvelope(track, {0x40, 0x60})) {
+            throw std::runtime_error("could not install waitless loop in the PSG track");
+        }
+        const auto slot = processor.queuePlaybackPlan(
+            edit, std::move(plan), processor.next_silence_epoch_,
+            processor.editorMasterVolumePercent());
+        if (slot == 0xff) throw std::runtime_error("could not queue sequence fault fixture");
+        processor.publishPlaybackPlan(slot);
+    }
+
     static std::uint64_t programNoteDrops(const MgstcAudioProcessor& p) { return p.program_note_drops_.load(); }
     static int appliedProgramIndex(const MgstcAudioProcessor& p) { return p.applied_program_index_; }
     static std::uint64_t programFailureCount(const MgstcAudioProcessor& p) { return p.program_failure_count_.load(); }
@@ -6024,8 +6045,11 @@ void testPluginProjectRestore() {
         saved.editorMasterVolumePercent() == 40,
         "impossible master volume does not partial-apply");
 
-    MgstcAudioProcessor instance_a;
-    MgstcAudioProcessor instance_b;
+    // Keep all instances alive together without exhausting the Debug test stack.
+    auto instance_a_owner = std::make_unique<MgstcAudioProcessor>();
+    auto& instance_a = *instance_a_owner;
+    auto instance_b_owner = std::make_unique<MgstcAudioProcessor>();
+    auto& instance_b = *instance_b_owner;
     auto left = documentFrom(psgOnlyTimbre(), 0, {});
     left.master_volume_percent = 30;
     auto right = documentFrom(opllOnlyTimbre(), 0, {});
@@ -6034,8 +6058,10 @@ void testPluginProjectRestore() {
     require(instance_b.replacePluginState(right), "instance B E4");
     const auto a_bytes = stateBytes(instance_a);
     const auto b_bytes = stateBytes(instance_b);
-    MgstcAudioProcessor restore_a;
-    MgstcAudioProcessor restore_b;
+    auto restore_a_owner = std::make_unique<MgstcAudioProcessor>();
+    auto& restore_a = *restore_a_owner;
+    auto restore_b_owner = std::make_unique<MgstcAudioProcessor>();
+    auto& restore_b = *restore_b_owner;
     restore_a.setStateInformation(
         a_bytes.getData(), static_cast<int>(a_bytes.getSize()));
     restore_b.setStateInformation(
@@ -10454,6 +10480,173 @@ void testToneLibrarySessionFallback() {
 
 #include "vst3_program_metrics.inc"
 
+void testSequenceFaultQuarantinesVst3Layer() {
+    using namespace mgstc::engine;
+    for (const bool delayed : {false, true}) {
+        ProgramMetricHost host;
+        auto& processor = host.processor;
+        auto sound = psgOnlyTimbre();
+        sound.layers.push_back(sccOnlyTimbre().layers.front());
+        auto& psg = sound.layers.front();
+        auto& scc = sound.layers.back();
+        psg.start_delay_form = StartDelayForm::AbsoluteTicks;
+        psg.start_delay_value = delayed ? 2 : 0;
+        scc.start_delay_form = StartDelayForm::AbsoluteTicks;
+        scc.start_delay_value = delayed ? 0 : 2;
+        scc.volume_envelope.kind = EnvelopeKind::Sequence;
+        scc.volume_envelope.events = {
+            {.kind = EnvelopeEventKind::Volume, .value = 15, .count = 0},
+        };
+        scc.envelope_timeline.length_counts = 1;
+        scc.envelope_timeline.loop_start_count = 0;
+        scc.envelope_timeline.loop_end_count = 1;
+        require(processor.replacePluginState(documentFrom(sound, 0, {})),
+            "load valid PSG and SCC layers");
+        host.prepare();
+        processor.editorRetainCompositeScope();
+        Access::publishSequenceFaultFixture(processor, sound);
+        host.render();
+
+        const auto psg_track = Access::plan(processor).physicalTrack(0, 0);
+        const auto scc_track = Access::plan(processor).physicalTrack(1, 0);
+        const auto psg_bit = std::uint32_t{1} << psg_track;
+        const auto scc_bit = std::uint32_t{1} << scc_track;
+        auto& engine = processor.editorEngineForAnalysis();
+        std::uint64_t fault_generation{};
+        int faults = 0;
+        int rejections = 0;
+        const auto render = [&](int blocks) {
+            double peak{};
+            for (int block = 0; block < blocks; ++block)
+                peak = std::max(peak, host.render());
+            EngineNotice notice{};
+            while (engine.pollNotice(notice)) {
+                if (notice.type == EngineNoticeType::TrackSequenceFault) {
+                    require(notice.track == psg_track
+                            && notice.sequence_error == SequenceError::InstructionBudgetExceeded
+                            && notice.generation != 0,
+                        "the first fault identifies the PSG track, reason and Program generation");
+                    ++faults;
+                    fault_generation = notice.generation;
+                } else if (notice.type == EngineNoticeType::CommandRejected
+                            && notice.sequence_error == SequenceError::InstructionBudgetExceeded) {
+                    require(notice.command == EngineCommandType::NoteOn
+                            && notice.track == psg_track && notice.generation == fault_generation,
+                        "rejection identifies the latched PSG track and its Program generation");
+                    ++rejections;
+                }
+            }
+            return peak;
+        };
+
+        host.noteOn();
+        host.render();
+        require(Access::scheduler(processor).isPending(delayed ? psg_track : scc_track)
+                && !processor.editorAuditionBlockReason().empty(),
+            "a real delayed layer is pending and blocks audition");
+        const auto initial_peak = render(16);
+        require(faults == 1 && rejections == 0 && engine.realtimeSequenceFaulted(psg_track),
+            "first onset produces exactly one PSG budget fault");
+        require(Access::isInactive(processor, psg_track) && Access::keyoffDue(processor, psg_track) == 0
+                && Access::isActive(processor, scc_track) && initial_peak > 0.001
+                && Access::scheduler(processor).pendingCount() == 0,
+            "the healthy SCC layer remains audible and the PSG is inactive");
+
+        auto scope = std::make_unique<OpllScopeFrame>();
+        std::uint64_t cursor{};
+        const auto checkMixedScope = [&] {
+            require(processor.editorPollLatestOpllScope(*scope, cursor)
+                    && scope->program_generation == fault_generation
+                    && (scope->captured_track_mask & (psg_bit | scc_bit)) == scc_bit,
+                "scope captures the SCC sibling and excludes the faulted PSG");
+        };
+        checkMixedScope();
+        const auto note_generation = scope->track_note_generation[psg_track];
+        double retry_peak{};
+        for (int retry = 0; retry < 2; ++retry) {
+            const auto log_start = Access::noteOnCount(processor);
+            host.noteOff();
+            host.noteOn();
+            retry_peak = render(16);
+            require(faults == 1 && rejections == retry + 1 && retry_peak > 0.001
+                    && Access::isInactive(processor, psg_track)
+                    && Access::isActive(processor, scc_track)
+                    && Access::scheduler(processor).pendingCount() == 0,
+                "same-track retry rejects the faulted layer and preserves the audible sibling");
+            require(Access::noteOnCount(processor) == log_start + 1
+                    && Access::logTrack(processor, log_start) == scc_track,
+                "the rejected layer adds no onset record");
+            checkMixedScope();
+            require(scope->track_note_generation[psg_track] == note_generation,
+                "rejected retry does not start a new PSG note generation");
+        }
+
+        const auto previous_context = scope->selection_context;
+        const auto previous_sample_end = scope->sample_end;
+        const auto log_before_fault_only = Access::noteOnCount(processor);
+        constexpr int fault_only_note = 118; // PSG: 116, SCC: 121 (out of range).
+        host.noteOff();
+        host.noteOn(fault_only_note);
+        render(16);
+        require(faults == 1 && rejections == 3
+                && Access::noteOnCount(processor) == log_before_fault_only
+                && Access::scheduler(processor).pendingCount() == 0 && !engine.hasRealtimeWork(),
+            "a note targeting only the faulted PSG produces no new DAW or engine work");
+        checkMixedScope();
+        require(scope->selection_context == previous_context
+                && scope->sample_end > previous_sample_end,
+            "a rejected fault-only note preserves the prior scope selection in newly rendered frames");
+
+        host.noteOff(fault_only_note);
+        // Service the bounded scope queue while the output DC blocker settles.
+        // Otherwise the eight old frames fill it before the reload.
+        for (int i = 0; i < 8; ++i) {
+            render(16);
+            static_cast<void>(processor.editorPollLatestOpllScope(*scope, cursor));
+        }
+        const auto stopped_peak = host.render();
+        const auto pcm = createProgramMetricPcm();
+        require(stopped_peak < 1.0e-5 && !engine.hasRealtimeWork()
+                && processor.editorAuditionBlockReason().empty()
+                && processor.editorPlayPcmPreview(pcm, 0, pcm->mono_samples.size(), 1.0f),
+            "last note-off clears work and restores editor audition after a fault");
+        const auto preview_peak = host.render();
+        require(preview_peak > 0.2, "the admitted editor audition produces PCM");
+        processor.editorStopPcmPreview();
+        host.midi.addEvent(juce::MidiMessage::allSoundOff(1), 0);
+        host.render();
+        require(!engine.hasRealtimeWork() && Access::scheduler(processor).pendingCount() == 0,
+            "All Sound Off clears all remaining work and delayed events");
+
+        auto repaired = psgOnlyTimbre();
+        repaired.layers.front().start_delay_value = 0;
+        require(processor.replacePluginState(documentFrom(repaired, 0, {})),
+            "publish a healthy Program on the former fault track");
+        host.render();
+        require(!engine.realtimeSequenceFaulted(psg_track), "new Program clears the fault latch");
+        host.noteOn();
+        const auto recovered_peak = render(16);
+        const bool captured = processor.editorPollLatestOpllScope(*scope, cursor);
+        std::printf("fault_recovery peak=%.10f active=%d captured=%d gen=%llu fault_gen=%llu mask=%u psg=%u\n",
+            recovered_peak, Access::isActive(processor, psg_track), captured,
+            static_cast<unsigned long long>(scope->program_generation),
+            static_cast<unsigned long long>(fault_generation), scope->captured_track_mask, psg_bit);
+        require(recovered_peak > 0.001 && Access::isActive(processor, psg_track)
+                && captured
+                && scope->program_generation != fault_generation
+                && (scope->captured_track_mask & psg_bit) != 0,
+            "the new Program renders and captures the former fault track under a fresh generation");
+        processor.editorReleaseCompositeScope();
+        std::printf("sequence_fault_vst3 start=%s track=%u sibling=%u fault_generation=%llu "
+                    "reload_generation=%llu faults=%d rejected=%d sibling_pcm=%f retry_pcm=%f "
+                    "after_off=%f preview=%f recovered=%f\n",
+            delayed ? "due" : "immediate", static_cast<unsigned>(psg_track),
+            static_cast<unsigned>(scc_track), static_cast<unsigned long long>(fault_generation),
+            static_cast<unsigned long long>(scope->program_generation), faults, rejections,
+            initial_peak, retry_peak, stopped_peak, preview_peak, recovered_peak);
+    }
+}
+
 // Render the product's normal MIDI and editor preview paths at the native rate.
 void testRateReleaseAllowsAudition() {
     using namespace mgstc::engine;
@@ -10663,6 +10856,7 @@ int main() {
         testHostProgramChangePreservesClocksAndLatency();
         testBankOperationsApplyToPlayingProgram();
         testVst3ProgramMetrics();
+        testSequenceFaultQuarantinesVst3Layer();
         testRateReleaseAllowsAudition();
         testProgramAutomationTechnicalProbes();
         testOverdueMappedEventsKeepOrderAndDoNotStick();

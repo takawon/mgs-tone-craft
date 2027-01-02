@@ -264,6 +264,8 @@ private:
     void stopTrack(std::uint8_t track, bool hard) noexcept;
     void startVoice(std::uint8_t voice, std::uint8_t midi_note) noexcept;
     void fireDueLayers(std::uint64_t frame) noexcept;
+    void startLayer(std::uint8_t track, std::uint8_t midi_note) noexcept;
+    void reconcileSequenceFaults() noexcept;
     void recordNoteOn(
         std::uint8_t physical_track,
         std::uint8_t midi_note) noexcept;

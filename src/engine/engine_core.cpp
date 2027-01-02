@@ -101,7 +101,9 @@ bool EngineCore::takeOpllScopeFrame(
 }
 
 RenderResult EngineCore::render(
-    std::span<float> interleaved_stereo, SpectrumCapture* capture) noexcept {
+    std::span<float> interleaved_stereo,
+    SpectrumCapture* capture,
+    SequenceFaultObserver observer) noexcept {
     RenderResult result{};
     if ((interleaved_stereo.size() % 2) != 0) {
         std::fill(interleaved_stereo.begin(), interleaved_stereo.end(), 0.0F);
@@ -120,7 +122,24 @@ RenderResult EngineCore::render(
             std::array<std::uint64_t, RuntimeSession::kTrackCount> previous_notes{};
             for (std::uint8_t track = 0; track < RuntimeSession::kTrackCount; ++track)
                 previous_notes[track] = session_.noteStartGeneration(track);
+            const auto previous_faults = session_.sequenceFaultMask();
             result.tick_result = session_.processTick();
+            const auto new_faults = session_.sequenceFaultMask() & ~previous_faults;
+            if (new_faults != 0) {
+                for (auto bits = scope_requested_track_mask_ & new_faults;
+                     bits != 0; bits &= bits - 1U) {
+                    const auto track = std::countr_zero(bits);
+                    opll_scope_completed_.physical_samples[track].fill(0.0F);
+                    opll_scope_completed_.playback_positions[track] = {};
+                }
+                // Preserve the partial window for other tracks.
+                scope_requested_track_mask_ &= ~new_faults;
+                scope_waiting_track_mask_ &= ~new_faults;
+                scope_track_mask_ &= ~new_faults;
+                opll_scope_completed_.captured_track_mask &= ~new_faults;
+                if (observer.notify != nullptr)
+                    observer.notify(observer.context, new_faults, capture);
+            }
             if (!result.tick_result.ok()) {
                 std::fill(
                     interleaved_stereo.begin()
@@ -139,6 +158,7 @@ RenderResult EngineCore::render(
                 output_backend_->beginTick(new_note_tracks);
             }
             if (!writeActiveRegisters(session_.writes())) {
+                session_.retryFailedFaultMutes();
                 std::fill(
                     interleaved_stereo.begin()
                         + static_cast<std::ptrdiff_t>(frame * 2),

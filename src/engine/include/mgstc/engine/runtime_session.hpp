@@ -114,10 +114,18 @@ public:
     void gateUntilNoteOn() noexcept;
     void resetForKeyOn() noexcept;
     [[nodiscard]] TickResult processTick();
+    // Called only when the output rejected the current register batch.
+    void retryFailedFaultMutes() noexcept;
 
     // Software envelopes, pending keys, and key-off decay. Does not include
     // chip-hardware release tails after the session has already keyed off.
     [[nodiscard]] bool hasRealtimeWork() const noexcept;
+    [[nodiscard]] bool sequenceFaulted(std::uint8_t track) const noexcept {
+        return track < kTrackCount && (sequence_fault_mask_ & (1U << track)) != 0;
+    }
+    [[nodiscard]] std::uint32_t sequenceFaultMask() const noexcept {
+        return sequence_fault_mask_;
+    }
     [[nodiscard]] EnvelopePlaybackPosition playbackPosition(std::uint8_t track) const noexcept;
     [[nodiscard]] std::uint64_t noteStartGeneration(std::uint8_t track) const noexcept {
         return track < kTrackCount ? note_start_generations_[track] : 0;
@@ -163,7 +171,10 @@ private:
     std::array<bool, kTrackCount> audition_track_running_{};
     std::array<bool, 3> retired_psg_rate_{};
     std::array<bool, kTrackCount> force_mute_pending_{};
-    std::array<bool, kTrackCount> sequence_faulted_{};
+    static_assert(kTrackCount <= 32);
+    std::uint32_t sequence_fault_mask_{};
+    std::uint32_t fault_mute_pending_{};
+    [[nodiscard]] MapError mapFaultMute(std::uint8_t track);
     std::array<bool, kTrackCount> sequence_key_off_{};
     std::array<std::uint64_t, kTrackCount> note_start_generations_{};
     std::array<std::uint8_t, kTrackCount> current_notes_{};

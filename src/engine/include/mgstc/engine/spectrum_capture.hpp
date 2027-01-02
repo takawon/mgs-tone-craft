@@ -64,6 +64,7 @@ public:
         guide_ = guide;
         output_gain_ = output_gain;
     }
+    void setGuideNote(SpectrumGuideNote guide) noexcept { guide_ = guide; }
     bool channelsEnabled() const noexcept { return channels_enabled_; }
     std::uint8_t sourceMask() const noexcept { return static_cast<std::uint8_t>(work_.context & 7); }
     std::uint64_t context() const noexcept { return work_.context; }

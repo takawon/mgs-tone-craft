@@ -7,6 +7,7 @@ extern void mgstcHostRenderGapTestHook() noexcept;
 
 #include <type_traits>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -742,9 +743,7 @@ void RealtimeEngineHost::noteStopped(std::uint8_t track) noexcept {
 
 void RealtimeEngineHost::allNotesStopped() noexcept {
     ++scope_program_epoch_;
-    for (auto& note : active_guide_notes_) {
-        note.active = false;
-    }
+    active_guide_notes_.fill({});
     scope_requested_mask_ = 0;
     scope_started_mask_ = 0;
     scope_layer_tracks_.fill(-1);
@@ -781,6 +780,43 @@ void RealtimeEngineHost::reject(
         .type = EngineNoticeType::CommandRejected,
         .command = command,
     });
+}
+
+void RealtimeEngineHost::rejectFaultedNoteOn(std::uint8_t track) noexcept {
+    notify({
+        .type = EngineNoticeType::CommandRejected,
+        .command = EngineCommandType::NoteOn,
+        .track = track,
+        .sequence_error = SequenceError::InstructionBudgetExceeded,
+        .generation = scope_program_epoch_,
+    });
+}
+
+void RealtimeEngineHost::onSequenceFault(std::uint32_t tracks, SpectrumCapture* capture) noexcept {
+    scope_started_mask_ &= ~tracks;
+    for (auto bits = tracks; bits != 0; bits &= bits - 1U) {
+        const auto track = static_cast<std::uint8_t>(std::countr_zero(bits));
+        active_guide_notes_[track] = {};
+        notify({
+            .type = EngineNoticeType::TrackSequenceFault,
+            .track = track,
+            .sequence_error = SequenceError::InstructionBudgetExceeded,
+            .generation = scope_program_epoch_,
+        });
+    }
+    if ((tracks & (1U << last_guide_track_)) != 0) {
+        last_guide_note_ = 60;
+        last_guide_track_ = 0;
+        std::uint64_t newest_order = 0;
+        for (std::uint8_t track = 0; track < active_guide_notes_.size(); ++track) {
+            const auto& note = active_guide_notes_[track];
+            if (note.order <= newest_order) continue;
+            newest_order = note.order;
+            last_guide_note_ = note.note;
+            last_guide_track_ = track;
+        }
+    }
+    if (capture != nullptr) capture->setGuideNote(currentGuideNote());
 }
 
 void RealtimeEngineHost::applyOutputRouting(bool changed) noexcept {
@@ -953,11 +989,8 @@ void RealtimeEngineHost::applyPendingCommands() noexcept {
     while (commands_.tryPopIf(command, [this](const EngineCommand& next) noexcept {
         return next.publication_epoch <= allowed_publication_epoch_;
     })) {
-        if (command.editor_audition) {
-            if (daw_priority_.load(std::memory_order_acquire)) continue;
-            if (command.type == EngineCommandType::NoteOn)
-                audition_activity_.store(true, std::memory_order_release);
-        }
+        if (command.editor_audition && daw_priority_.load(std::memory_order_acquire))
+            continue;
         switch (command.type) {
         case EngineCommandType::SetScopeSelection:
             scope_ui_context_ = command.generation;
@@ -972,8 +1005,14 @@ void RealtimeEngineHost::applyPendingCommands() noexcept {
             if (!programs_[active_program_].engine.queueNoteOn(
                     command.track,
                     command.midi_note, command.output_note_token)) {
-                reject(command.type);
+                if (programs_[active_program_].engine.session().sequenceFaulted(command.track)) {
+                    rejectFaultedNoteOn(command.track);
+                } else {
+                    reject(command.type);
+                }
             } else {
+                if (command.editor_audition)
+                    audition_activity_.store(true, std::memory_order_release);
                 noteStarted(command.track, command.midi_note);
             }
             break;
@@ -1035,8 +1074,9 @@ bool RealtimeEngineHost::realtimeNoteOn(
     std::uint8_t midi_note) noexcept {
     RealtimeAccess access(*this);
     if (!access) return false;
-    if (!programs_[active_program_].engine.queueNoteOn(
-            track, midi_note)) {
+    auto& core = programs_[active_program_].engine;
+    if (!core.queueNoteOn(track, midi_note)) {
+        if (core.session().sequenceFaulted(track)) rejectFaultedNoteOn(track);
         return false;
     }
     noteStarted(track, midi_note);
@@ -1061,6 +1101,16 @@ bool RealtimeEngineHost::realtimeSilenceTrack(std::uint8_t track) noexcept {
     }
     noteStopped(track);
     return true;
+}
+
+bool RealtimeEngineHost::realtimeSequenceFaulted(std::uint8_t track) const noexcept {
+    RealtimeAccess access(*this);
+    return access && programs_[active_program_].engine.session().sequenceFaulted(track);
+}
+
+std::uint32_t RealtimeEngineHost::realtimeSequenceFaultMask() const noexcept {
+    RealtimeAccess access(*this);
+    return access ? programs_[active_program_].engine.session().sequenceFaultMask() : 0;
 }
 
 void RealtimeEngineHost::realtimeStop() noexcept {
@@ -1110,6 +1160,12 @@ RenderResult RealtimeEngineHost::renderAudio(
             spectrum_channels_enabled_.load(std::memory_order_acquire));
         capture = spectrum_capture_.get();
     }
+    const SequenceFaultObserver observer{
+        this,
+        [](void* context, std::uint32_t tracks, SpectrumCapture* capture) noexcept {
+            static_cast<RealtimeEngineHost*>(context)->onSequenceFault(tracks, capture);
+        },
+    };
     RenderResult result{};
     // Preserve every completed window even when a host callback spans several
     // ticks. Commands and capture context are serviced once for the whole call.
@@ -1121,7 +1177,7 @@ RenderResult RealtimeEngineHost::renderAudio(
         const auto remaining = interleaved_stereo.size() - offset;
         const auto run = split_scope ? std::min(remaining, OpllScopeFrame::kSampleCount * 2) : remaining;
         const auto tick_before = core.session().tick();
-        const auto part = core.render(interleaved_stereo.subspan(offset, run), capture);
+        const auto part = core.render(interleaved_stereo.subspan(offset, run), capture, observer);
         result.frames += part.frames;
         result.clipped = result.clipped || part.clipped;
         if (!part.ok() || core.session().tick() != tick_before)

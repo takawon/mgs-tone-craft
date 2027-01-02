@@ -24,14 +24,19 @@ enum class EngineNoticeType : std::uint8_t {
     ClipStarted,
     ClipEnded,
     ProgramActivated,
+    TrackSequenceFault,
 };
 
 struct EngineNotice {
     EngineNoticeType type{EngineNoticeType::CommandRejected};
     EngineCommandType command{EngineCommandType::Stop};
     RenderError render_error{RenderError::None};
+    std::uint8_t track{};
+    SequenceError sequence_error{SequenceError::None};
+    // Sequence fault notices use the active program epoch reported by scope frames.
     std::uint64_t generation{};
 };
+static_assert(sizeof(EngineNotice) <= 16, "Keep the fixed notice queue compact");
 
 struct MAmidiOutputSettings {
     std::string host{MAmidiMemoSoundOutput::kDefaultHost};
@@ -202,6 +207,8 @@ public:
         std::uint8_t midi_note) noexcept;
     [[nodiscard]] bool realtimeNoteOff(std::uint8_t track) noexcept;
     [[nodiscard]] bool realtimeSilenceTrack(std::uint8_t track) noexcept;
+    [[nodiscard]] bool realtimeSequenceFaulted(std::uint8_t track) const noexcept;
+    [[nodiscard]] std::uint32_t realtimeSequenceFaultMask() const noexcept;
     void realtimeStop() noexcept;
 
     // Audio thread only. Commands are drained before the first sample.
@@ -283,7 +290,9 @@ private:
     void applyPendingCommands() noexcept;
     void loadProgram(const EngineCommand& command) noexcept;
     void reject(EngineCommandType command) noexcept;
+    void rejectFaultedNoteOn(std::uint8_t track) noexcept;
     void notify(const EngineNotice& notice) noexcept;
+    void onSequenceFault(std::uint32_t tracks, SpectrumCapture* capture) noexcept;
     void applyOutputRouting(bool changed = true) noexcept;
     void applyOutputRouting(EngineCore& engine) noexcept;
     void noteStarted(std::uint8_t track, std::uint8_t note) noexcept;

@@ -33,7 +33,7 @@ RuntimeSession::RuntimeSession(
 }
 
 EnvelopePlaybackPosition RuntimeSession::playbackPosition(std::uint8_t track) const noexcept {
-    if (track >= kTrackCount || sequence_faulted_[track]
+    if (track >= kTrackCount || sequenceFaulted(track)
         || (audition_gated_ && !audition_track_running_[track])) return {};
     // Sequence key-off freezes execution; a k decay may still be sounding,
     // but it must not animate steps that are no longer being executed.
@@ -260,7 +260,7 @@ bool RuntimeSession::queueNoteOn(
     std::uint8_t track,
     std::uint8_t midi_note) noexcept {
     NotePitch pitch{};
-    if (track >= kTrackCount || !notePitch(midi_note, pitch)) {
+    if (track >= kTrackCount || sequenceFaulted(track) || !notePitch(midi_note, pitch)) {
         return false;
     }
     current_notes_[track] = midi_note;
@@ -270,7 +270,7 @@ bool RuntimeSession::queueNoteOn(
 }
 
 bool RuntimeSession::queueKeyOn(std::uint8_t track) noexcept {
-    if (track >= kTrackCount) {
+    if (track >= kTrackCount || sequenceFaulted(track)) {
         return false;
     }
     audition_track_running_[track] = true;
@@ -282,6 +282,9 @@ bool RuntimeSession::queueKeyOff(std::uint8_t track) noexcept {
     if (track >= kTrackCount) {
         return false;
     }
+    if (sequenceFaulted(track)) {
+        return true;  // Already isolated; any failed mute remains pending.
+    }
     pending_keys_[track] = PendingKey::Off;
     return true;
 }
@@ -289,6 +292,9 @@ bool RuntimeSession::queueKeyOff(std::uint8_t track) noexcept {
 bool RuntimeSession::forceMuteTrack(std::uint8_t track) noexcept {
     if (track >= kTrackCount) {
         return false;
+    }
+    if (sequenceFaulted(track)) {
+        return true;  // Already isolated; any failed mute remains pending.
     }
     force_mute_pending_[track] = true;
     return true;
@@ -299,10 +305,12 @@ void RuntimeSession::gateUntilNoteOn() noexcept {
     retired_psg_rate_.fill(false);
     audition_track_running_.fill(false);
     force_mute_pending_.fill(false);
-    sequence_faulted_.fill(false);
+    sequence_fault_mask_ = 0;
+    fault_mute_pending_ = 0;
 }
 
 bool RuntimeSession::hasRealtimeWork() const noexcept {
+    if (fault_mute_pending_ != 0) return true;
     for (std::uint8_t track = 0; track < kTrackCount; ++track) {
         if (pending_keys_[track] != PendingKey::None
             || audition_track_running_[track]
@@ -335,9 +343,35 @@ void RuntimeSession::resetForKeyOn() noexcept {
     retired_psg_rate_.fill(false);
     audition_track_running_.fill(false);
     force_mute_pending_.fill(false);
-    sequence_faulted_.fill(false);
+    sequence_fault_mask_ = 0;
+    fault_mute_pending_ = 0;
     sequence_key_off_.fill(false);
     psg_period_pending_ = false;
+}
+
+void RuntimeSession::retryFailedFaultMutes() noexcept {
+    if (!sequence_fault_mask_) return;
+    for (const auto& write : writes()) {
+        if (write.reason == WriteReason::Volume && sequenceFaulted(write.track)) {
+            fault_mute_pending_ |= 1U << write.track;
+        }
+    }
+}
+
+MapError RuntimeSession::mapFaultMute(std::uint8_t track) {
+    if (track >= 3 && track < 8) {
+        const auto error = mapper_.writeSccKey(track, false, tick_, writes_);
+        if (error != MapError::None) return error;
+    } else if (track >= 8) {
+        NotePitch pitch{};
+        if (notePitch(current_notes_[track], pitch)) {
+            const auto error = mapper_.writeOpllPitch(
+                track, pitch.opll, false, tick_, writes_, track_opll_sustain_[track]);
+            if (error != MapError::None) return error;
+        }
+    }
+    return mapper_.mapMeaningEvent(
+        track, MeaningEvent{tick_, MeaningEventKind::Volume, 0, 0}, tick_, writes_);
 }
 
 TickResult RuntimeSession::processTick() {
@@ -365,7 +399,16 @@ TickResult RuntimeSession::processTick() {
 
     for (std::uint8_t track = 0; track < kTrackCount; ++track) {
         auto& runtime = tracks_[track];
-        if (sequence_faulted_[track]) {
+        if (sequenceFaulted(track)) {
+            if (fault_mute_pending_ & (1U << track)) {
+                // A later y command may have reassigned these channels to drums.
+                // The final mirror check handles a return to melodic mode.
+                if (track >= 14 && (mapper_.opllMirror()[0x0E] & 0x20)) continue;
+                const auto error = mapFaultMute(track);
+                if (error != MapError::None) {
+                    return {tick_, track, SequenceError::InstructionBudgetExceeded, error};
+                }
+            }
             continue;
         }
         if (force_mute_pending_[track]) {
@@ -740,47 +783,20 @@ TickResult RuntimeSession::processTick() {
         meaning_events_.clear();
         const auto sequence_error = runtime.processTick(meaning_events_);
         if (sequence_error == SequenceError::InstructionBudgetExceeded) {
-            sequence_faulted_[track] = true;
+            sequence_fault_mask_ |= 1U << track;
+            fault_mute_pending_ |= 1U << track;
+            pending_keys_[track] = PendingKey::None;
+            force_mute_pending_[track] = false;
+            audition_track_running_[track] = false;
             key_off_decay_active_[track] = false;
-            if (track < 8) {
-                sequence_key_off_[track] = true;
-            }
-            if (track >= 3 && track < 8) {
-                const auto key_error = mapper_.writeSccKey(
-                    track, false, tick_, writes_);
-                if (key_error != MapError::None) {
-                    return {tick_, track, sequence_error, key_error};
-                }
-            } else if (track >= 8) {
-                NotePitch pitch{};
-                if (notePitch(current_notes_[track], pitch)) {
-                    const auto key_error = mapper_.writeOpllPitch(
-                        track,
-                        pitch.opll,
-                        false,
-                        tick_,
-                        writes_,
-                        track_opll_sustain_[track]);
-                    if (key_error != MapError::None) {
-                        return {tick_, track, sequence_error, key_error};
-                    }
-                }
-            }
-            const auto mute_error = mapper_.mapMeaningEvent(
-                track,
-                MeaningEvent{
-                    tick_,
-                    MeaningEventKind::Volume,
-                    0,
-                    0,
-                },
-                tick_,
-                writes_);
+            key_off_decay_progress_[track] = 0;
+            key_off_decay_volume_[track] = 0;
+            if (track < 8) sequence_key_off_[track] = true;
+            runtime.keyOff(track < 8);
+            const auto mute_error = mapFaultMute(track);
             if (mute_error != MapError::None) {
                 return {tick_, track, sequence_error, mute_error};
             }
-            runtime.keyOff(track < 8);
-            audition_track_running_[track] = false;
             continue;
         }
         if (sequence_error != SequenceError::None) {
@@ -841,6 +857,31 @@ TickResult RuntimeSession::processTick() {
         }
     }
 
+    // Another track's y command can reopen a faulted channel. Keep the
+    // authored write and restore silence before the next sample. In rhythm
+    // mode the last three OPLL channels belong to the percussion instruments.
+    if (sequence_fault_mask_) {
+        const auto& opll = mapper_.opllMirror();
+        for (std::uint8_t track = 0; track < kTrackCount; ++track) {
+            if (!sequenceFaulted(track)) continue;
+            if (track < 3) {
+                if (!(mapper_.psgMirror()[8 + track] & 0x1F)) continue;
+            } else if (track >= 8) {
+                const auto channel = track - 8;
+                if (channel >= 6 && (opll[0x0E] & 0x20)) continue;
+                if (!(opll[0x20 + channel] & 0x10)
+                    && (opll[0x30 + channel] & 0x0F) == 0x0F) continue;
+            } else {
+                continue;
+            }
+            fault_mute_pending_ |= 1U << track;
+            const auto error = mapFaultMute(track);
+            if (error != MapError::None) {
+                return {tick_, track, SequenceError::InstructionBudgetExceeded, error};
+            }
+        }
+    }
+
     // EngineCore discards the entire write batch on a later mapping error.
     // A later PSG y write takes precedence until the next tick.
     if (audition_gated_) {
@@ -854,6 +895,8 @@ TickResult RuntimeSession::processTick() {
             }
         }
     }
+    // A failed tick discards the whole batch. Retry only the mute, never the sequence.
+    fault_mute_pending_ = 0;
     const TickResult result{tick_, 0, SequenceError::None, MapError::None};
     ++tick_;
     return result;

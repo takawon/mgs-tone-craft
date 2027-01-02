@@ -684,6 +684,340 @@ void testEmptyEnvelopeLoopMutesTrackVolume() {
     REQUIRE_EQ(last_volume, std::optional<int>{0});
 }
 
+void testRuntimeSequenceFaultLatchesOnlyFailedTrack() {
+    struct Case {
+        std::uint8_t track;
+        ChipId chip;
+        std::uint8_t volume_port;
+        std::uint8_t volume_address;
+        std::uint8_t mute_volume;
+    };
+    for (const auto& test : std::array{
+             Case{0, ChipId::Psg, 0, 0x08, 0},
+             Case{3, ChipId::Scc, 2, 0x00, 0},
+             Case{8, ChipId::Opll, 0, 0x30, 0x0F}}) {
+        const auto faulty = test.track;
+        const auto healthy = static_cast<std::uint8_t>(faulty + 1);
+        RuntimeSession session(16, 64);
+        RuntimeSession reference(16, 64);
+        for (auto* runtime : {&session, &reference}) {
+            runtime->gateUntilNoteOn();
+            REQUIRE_EQ(runtime->setSequenceEnvelope(healthy, {0x40, 0x0F, 0x60}), true);
+            REQUIRE_EQ(runtime->queueNoteOn(healthy, 67), true);
+        }
+        REQUIRE_EQ(session.setSequenceEnvelope(faulty, {0x0F, 0x40, 0x60}), true);
+
+        auto writes_for = [](const RuntimeSession& runtime, std::uint8_t track) {
+            std::vector<RegisterWrite> selected;
+            for (auto write : runtime.writes()) {
+                if (write.track == track) {
+                    write.sequence = 0;  // Retain per-track order and tick.
+                    selected.push_back(write);
+                }
+            }
+            return selected;
+        };
+        auto step = [&] {
+            const auto result = session.processTick();
+            const auto baseline = reference.processTick();
+            REQUIRE_EQ(result.ok(), true);
+            REQUIRE_EQ(baseline.ok(), true);
+            REQUIRE_EQ(result.tick, baseline.tick);
+            REQUIRE_EQ(writes_for(session, healthy), writes_for(reference, healthy));
+            REQUIRE_EQ(session.sequenceFaulted(healthy), false);
+            return result.tick;
+        };
+        step();
+        const auto healthy_generation = session.noteStartGeneration(healthy);
+        REQUIRE_EQ(healthy_generation, 1U);
+        REQUIRE_EQ(session.queueNoteOn(faulty, 60), true);
+        step();
+        REQUIRE_EQ(session.sequenceFaultMask(), 0U);
+        REQUIRE_EQ(session.playbackPosition(faulty).active, true);
+        REQUIRE_EQ(session.noteStartGeneration(faulty), 1U);
+        const auto before_fault = writes_for(session, faulty);
+        REQUIRE_EQ(std::ranges::any_of(before_fault, [&](const RegisterWrite& write) {
+            return write.reason == WriteReason::Volume && write.address == test.volume_address
+                && (write.value & 0x0F) == (test.chip == ChipId::Opll ? 0 : 15);
+        }), true);
+
+        const auto fault_tick = step();
+        REQUIRE_EQ(session.sequenceFaultMask(), 1U << faulty);
+        REQUIRE_EQ(session.playbackPosition(faulty).active, false);
+        REQUIRE_EQ(session.hasRealtimeWork(), true);
+        const auto muted = writes_for(session, faulty);
+        REQUIRE_EQ(muted.size(), test.chip == ChipId::Psg ? 1U : 2U);
+        const auto& volume = muted.back();
+        REQUIRE_EQ(volume.tick, fault_tick);
+        REQUIRE_EQ(volume.chip, test.chip);
+        REQUIRE_EQ(volume.port, test.volume_port);
+        REQUIRE_EQ(volume.address, test.volume_address);
+        REQUIRE_EQ(volume.reason, WriteReason::Volume);
+        REQUIRE_EQ(volume.value & 0x0F, test.mute_volume);
+        int key_off_value = -1;
+        if (test.chip != ChipId::Psg) {
+            const auto& key_off = muted.front();
+            REQUIRE_EQ(key_off.tick, fault_tick);
+            REQUIRE_EQ(key_off.reason, WriteReason::KeyOff);
+            REQUIRE_EQ(key_off.chip, test.chip);
+            if (test.chip == ChipId::Scc) {
+                REQUIRE_EQ(key_off.port, 3);
+                REQUIRE_EQ(key_off.address, 0);
+                REQUIRE_EQ(key_off.value, 0x02);  // The other channel stays keyed on.
+            } else {
+                const auto key_on = std::ranges::find_if(before_fault, [](const RegisterWrite& write) {
+                    return write.reason == WriteReason::KeyOn;
+                });
+                REQUIRE_EQ(key_on != before_fault.end(), true);
+                REQUIRE_EQ(key_off.port, 0);
+                REQUIRE_EQ(key_off.address, 0x20);
+                REQUIRE_EQ(key_off.value, key_on->value & ~0x10);  // Keep pitch, clear key.
+            }
+            key_off_value = key_off.value;
+        }
+
+        // Cleanup requests must neither unlock the latch nor leave new work.
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            REQUIRE_EQ(session.queueKeyOff(faulty), true);
+            REQUIRE_EQ(session.queueNoteOn(faulty, 72), false);
+            REQUIRE_EQ(session.forceMuteTrack(faulty), true);
+            REQUIRE_EQ(session.queueKeyOn(faulty), false);
+            step();
+            REQUIRE_EQ(writes_for(session, faulty).empty(), true);
+            REQUIRE_EQ(session.sequenceFaulted(faulty), true);
+            REQUIRE_EQ(session.noteStartGeneration(faulty), 1U);
+            REQUIRE_EQ(session.noteStartGeneration(healthy), healthy_generation);
+        }
+        REQUIRE_EQ(session.forceMuteTrack(healthy), true);
+        REQUIRE_EQ(reference.forceMuteTrack(healthy), true);
+        step();
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+        REQUIRE_EQ(writes_for(session, faulty).empty(), true);
+
+        session.resetForKeyOn();
+        REQUIRE_EQ(session.sequenceFaultMask(), 0U);
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+        REQUIRE_EQ(session.queueKeyOn(faulty), true);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.noteStartGeneration(faulty), 2U);
+        REQUIRE_EQ(session.sequenceFaulted(faulty), false);
+        REQUIRE_EQ(session.processTick().ok(), true);
+        REQUIRE_EQ(session.sequenceFaulted(faulty), true);
+        REQUIRE_EQ(session.hasRealtimeWork(), false);
+        std::cout << "sequence_fault_runtime track=" << static_cast<int>(faulty)
+                  << " tick=" << fault_tick << " volume_port=" << static_cast<int>(volume.port)
+                  << " volume_address=" << static_cast<int>(volume.address)
+                  << " volume_value=" << static_cast<int>(volume.value)
+                  << " key_off_value=" << key_off_value << " preserved_generation="
+                  << healthy_generation << " reset_generation=" << session.noteStartGeneration(faulty) << '\n';
+    }
+}
+
+void testRuntimeSequenceFaultRetriesMuteAfterBufferOverflow() {
+    constexpr std::uint8_t track = 0;
+    auto setup = [](RuntimeSession& session) {
+        session.gateUntilNoteOn();
+        REQUIRE_EQ(session.setSequenceEnvelope(track, {0x40, 0x60}), true);
+        REQUIRE_EQ(session.queueNoteOn(track, 60), true);
+    };
+    RuntimeSession probe(16, 32);
+    setup(probe);
+    REQUIRE_EQ(probe.processTick().ok(), true);
+    REQUIRE_EQ(probe.sequenceFaulted(track), true);
+    REQUIRE_EQ(probe.writes().size() > 1, true);
+    const auto expected_mute = probe.writes().back();
+    REQUIRE_EQ(expected_mute.reason, WriteReason::Volume);
+    REQUIRE_EQ(expected_mute.address, 8);
+    REQUIRE_EQ(expected_mute.value, 0);
+    const auto capacity = probe.writes().size() - 1;
+
+    RuntimeSession limited(16, capacity);
+    setup(limited);
+    const auto failure = limited.processTick();
+    REQUIRE_EQ(failure.ok(), false);
+    REQUIRE_EQ(failure.track, track);
+    REQUIRE_EQ(failure.sequence_error, SequenceError::InstructionBudgetExceeded);
+    REQUIRE_EQ(failure.map_error, MapError::BufferOverflow);
+    REQUIRE_EQ(limited.sequenceFaulted(track), true);
+    REQUIRE_EQ(limited.hasRealtimeWork(), true);
+    REQUIRE_EQ(limited.writes().size(), capacity);
+    REQUIRE_EQ(std::ranges::equal(limited.writes(), probe.writes().first(capacity)), true);
+    REQUIRE_EQ(limited.queueNoteOn(track, 72), false);
+    REQUIRE_EQ(limited.queueKeyOff(track), true);
+    REQUIRE_EQ(limited.forceMuteTrack(track), true);
+
+    const auto retry = limited.processTick();
+    REQUIRE_EQ(retry.ok(), true);
+    REQUIRE_EQ(retry.tick, failure.tick);
+    REQUIRE_EQ(limited.writes().size(), 1U);
+    auto retried_mute = limited.writes().front();
+    retried_mute.sequence = expected_mute.sequence;
+    REQUIRE_EQ(retried_mute, expected_mute);
+    REQUIRE_EQ(limited.hasRealtimeWork(), false);
+    REQUIRE_EQ(limited.queueKeyOn(track), false);
+    REQUIRE_EQ(limited.processTick().ok(), true);
+    REQUIRE_EQ(limited.writes().empty(), true);
+    REQUIRE_EQ(limited.noteStartGeneration(track), 1U);
+    std::cout << "sequence_fault_mute_retry capacity=" << capacity << " tick=" << retry.tick
+              << " address=" << static_cast<int>(retried_mute.address)
+              << " value=" << static_cast<int>(retried_mute.value) << '\n';
+}
+
+void testRuntimeSequenceFaultMutesAfterSharedRegisterWrites() {
+    for (const auto track : {std::uint8_t{0}, std::uint8_t{8}}) {
+        const bool psg = track == 0;
+        const auto chip = psg ? ChipId::Psg : ChipId::Opll;
+        const auto writer = static_cast<std::uint8_t>(track + 1);
+        const auto volume_address = static_cast<std::uint8_t>(psg ? 8 : 0x30);
+        for (const bool delayed : {false, true}) {
+            for (const auto value : {std::uint8_t{15}, std::uint8_t{16}}) {
+                if (!psg && value != 16) continue;
+                RuntimeSession session(16, 64);
+                session.gateUntilNoteOn();
+                REQUIRE_EQ(session.setSequenceEnvelope(track, {0x40, 0x60}), true);
+                const auto author = psg
+                    ? std::vector<std::uint8_t>{0x11, 8, value}
+                    : std::vector<std::uint8_t>{0x11, 0x20, 0x10, 0x11, 0x30, 0x20};
+                auto envelope = author;
+                envelope.insert(envelope.end(), {0x40, 0x0F, 0x60});
+                REQUIRE_EQ(session.setSequenceEnvelope(writer, std::move(envelope)), true);
+                REQUIRE_EQ(session.queueNoteOn(track, 60), true);
+                if (delayed) {
+                    REQUIRE_EQ(session.processTick().ok(), true);
+                    REQUIRE_EQ(session.sequenceFaulted(track), true);
+                    REQUIRE_EQ(session.hasRealtimeWork(), false);
+                }
+                REQUIRE_EQ(session.queueNoteOn(writer, 67), true);
+                const auto result = session.processTick();
+                REQUIRE_EQ(result.ok(), true);
+                REQUIRE_EQ(session.sequenceFaultMask(), 1U << track);
+                REQUIRE_EQ(session.hasRealtimeWork(), true);
+
+                const auto writes = session.writes();
+                std::vector<std::uint8_t> authored;
+                for (const auto& write : writes) {
+                    if (write.reason == WriteReason::EnvelopeY && write.track == writer) {
+                        REQUIRE_EQ(write.chip, chip);
+                        REQUIRE_EQ(write.port, 0);
+                        authored.insert(authored.end(), {0x11, write.address, write.value});
+                    }
+                }
+                REQUIRE_EQ(authored, author);
+                const auto last_value = [&](std::uint8_t address) -> int {
+                    for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+                        if (it->chip == chip && it->port == 0 && it->address == address) {
+                            return it->value;
+                        }
+                    }
+                    return -1;
+                };
+                const auto mute = writes.back();
+                REQUIRE_EQ(mute.track, track);
+                REQUIRE_EQ(mute.reason, WriteReason::Volume);
+                REQUIRE_EQ(mute.address, volume_address);
+                REQUIRE_EQ(last_value(volume_address), psg ? 0 : 0x2F);
+                const auto sibling_volume = last_value(static_cast<std::uint8_t>(volume_address + 1));
+                REQUIRE_EQ(sibling_volume >= 0, true);
+                REQUIRE_EQ(sibling_volume & 0x0F, psg ? 15 : 0);
+                if (!psg) {
+                    REQUIRE_EQ(last_value(0x20), 0);
+                    const auto sibling_key = last_value(0x21);
+                    REQUIRE_EQ(sibling_key >= 0, true);
+                    REQUIRE_EQ(sibling_key & 0x10, 0x10);
+                }
+
+                REQUIRE_EQ(session.processTick().ok(), true);
+                REQUIRE_EQ(std::ranges::none_of(session.writes(), [&](const RegisterWrite& write) {
+                    return write.track == track;
+                }), true);
+                REQUIRE_EQ(session.queueKeyOff(writer), true);
+                REQUIRE_EQ(session.processTick().ok(), true);
+                REQUIRE_EQ(session.hasRealtimeWork(), false);
+                std::cout << "sequence_fault_shared_register track=" << static_cast<int>(track)
+                          << " delayed=" << delayed << " tick=" << result.tick
+                          << " final_target_volume=" << static_cast<int>(mute.value) << '\n';
+            }
+        }
+    }
+}
+
+void testEngineCoreRetriesSequenceFaultMuteAfterChipWriteError() {
+    using namespace mgstc::engine;
+    struct RejectOnceBackend final : SoundOutputBackend {
+        std::vector<std::vector<RegisterWrite>> batches;
+        std::array<std::uint32_t, 4> note_masks{};
+        std::size_t ticks{};
+        std::uint8_t volume{};
+        bool reject_next{};
+
+        bool open() override { return true; }
+        void close() override {}
+        bool isOpen() const override { return true; }
+        bool writeRegister(const RegisterWrite& write) override {
+            if (write.chip == ChipId::Psg && write.port == 0 && write.address == 8)
+                volume = write.value;
+            return true;
+        }
+        bool writeRegisters(std::span<const RegisterWrite> writes) override {
+            if (writes.empty()) return true;
+            batches.emplace_back(writes.begin(), writes.end());
+            if (std::exchange(reject_next, false)) return false;
+            for (const auto& write : writes) writeRegister(write);
+            return true;
+        }
+        void beginTick(std::uint32_t new_notes) noexcept override {
+            if (ticks < note_masks.size()) note_masks[ticks] = new_notes;
+            ++ticks;
+        }
+        void reset() override {}
+        void allNotesOff() override {}
+        SoundOutputKind kind() const override { return SoundOutputKind::MAmidiMemo; }
+    } backend;
+    EngineCore core;
+    core.setOutputBackend(&backend);
+    auto& session = core.session();
+    session.gateUntilNoteOn();
+    REQUIRE_EQ(session.setSequenceEnvelope(0, {0x0F, 0x40, 0x60}), true);
+    REQUIRE_EQ(core.queueNoteOn(0, 60), true);
+    std::array<float, 1600> pcm{};
+    REQUIRE_EQ(core.render(pcm).ok(), true);
+    REQUIRE_EQ(backend.batches.size(), 1U);
+    REQUIRE_EQ(backend.volume, 15);
+    const auto generation = session.noteStartGeneration(0);
+
+    backend.reject_next = true;
+    const auto failed = core.render(pcm);
+    REQUIRE_EQ(failed.error, RenderError::ChipWrite);
+    REQUIRE_EQ(backend.batches.size(), 2U);
+    REQUIRE_EQ(backend.batches[1].size(), 1U);
+    REQUIRE_EQ(backend.batches[1][0].reason, WriteReason::Volume);
+    REQUIRE_EQ(backend.batches[1][0].address, 8);
+    REQUIRE_EQ(backend.batches[1][0].value, 0);
+    REQUIRE_EQ(backend.volume, 15);
+    REQUIRE_EQ(session.sequenceFaulted(0), true);
+    REQUIRE_EQ(session.hasRealtimeWork(), true);
+    REQUIRE_EQ(core.queueNoteOn(0, 72), false);
+
+    const auto recovered = core.render(pcm);
+    REQUIRE_EQ(recovered.ok(), true);
+    REQUIRE_EQ(recovered.frames, 800U);
+    REQUIRE_EQ(backend.batches.size(), 3U);
+    REQUIRE_EQ(backend.batches[2].size(), 1U);
+    auto retry_write = backend.batches[2][0];
+    retry_write.tick = backend.batches[1][0].tick;
+    REQUIRE_EQ(retry_write, backend.batches[1][0]);
+    REQUIRE_EQ(backend.volume, 0);
+    REQUIRE_EQ(session.hasRealtimeWork(), false);
+    REQUIRE_EQ(session.noteStartGeneration(0), generation);
+    REQUIRE_EQ(backend.ticks, 3U);
+    REQUIRE_EQ(backend.note_masks, (std::array<std::uint32_t, 4>{1, 0, 0, 0}));
+    REQUIRE_EQ(core.render(pcm).ok(), true);
+    REQUIRE_EQ(backend.batches.size(), 3U);
+    REQUIRE_EQ(session.hasRealtimeWork(), false);
+    std::cout << "sequence_fault_chip_write failed_tick=" << failed.tick_result.tick
+              << " retry_tick=" << recovered.tick_result.tick << " mute_writes=1 final_r8=0\n";
+}
+
 void testOneCountSustainLoopFormatsHoldInsideBrackets() {
     using namespace mgstc::engine;
     auto layer = defaultCompositeTimbre().layers.front();
@@ -12825,6 +13159,10 @@ int main(int argc, char** argv) {
          testOneCountVolumeLoopHoldsWithoutBudgetFault},
         {"EmptyEnvelopeLoopMutesTrackVolume",
          testEmptyEnvelopeLoopMutesTrackVolume},
+        {"RuntimeSequenceFaultLatchesOnlyFailedTrack", testRuntimeSequenceFaultLatchesOnlyFailedTrack},
+        {"RuntimeSequenceFaultRetriesMuteAfterBufferOverflow", testRuntimeSequenceFaultRetriesMuteAfterBufferOverflow},
+        {"RuntimeSequenceFaultMutesAfterSharedRegisterWrites", testRuntimeSequenceFaultMutesAfterSharedRegisterWrites},
+        {"EngineCoreRetriesSequenceFaultMuteAfterChipWriteError", testEngineCoreRetriesSequenceFaultMuteAfterChipWriteError},
         {"OneCountSustainLoopFormatsHoldInsideBrackets",
          testOneCountSustainLoopFormatsHoldInsideBrackets},
         {"CompositeSequenceLanesLoopIndependently", testCompositeSequenceLanesLoopIndependently},
