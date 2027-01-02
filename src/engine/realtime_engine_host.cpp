@@ -720,12 +720,23 @@ void RealtimeEngineHost::noteStarted(
     if (track >= active_guide_notes_.size()) {
         return;
     }
+    const auto bit = 1U << track;
+    pending_guide_on_ &= ~bit;
+    deferred_guide_off_ &= ~bit;
+    activateGuideNote(track, note);
+    awaitScopeNoteOn(track);
+}
+
+void RealtimeEngineHost::activateGuideNote(std::uint8_t track, std::uint8_t note) noexcept {
     auto& active = active_guide_notes_[track];
     active.active = true;
     active.note = note;
     active.order = ++guide_note_order_;
     last_guide_note_ = note;
     last_guide_track_ = track;
+}
+
+void RealtimeEngineHost::awaitScopeNoteOn(std::uint8_t track) noexcept {
     if ((scope_requested_mask_ & (1U << track)) != 0) {
         scope_started_mask_ |= 1U << track;
         programs_[active_program_].engine.resetScopeCapture();
@@ -737,13 +748,42 @@ void RealtimeEngineHost::noteStarted(
 
 void RealtimeEngineHost::noteStopped(std::uint8_t track) noexcept {
     if (track < active_guide_notes_.size()) {
+        const auto bit = 1U << track;
+        cancelPendingGuideOn(bit);
+        deferred_guide_off_ &= ~bit;
         active_guide_notes_[track].active = false;
     }
+}
+
+void RealtimeEngineHost::cancelPendingGuideOn(std::uint32_t tracks) noexcept {
+    const auto cancelled = pending_guide_on_ & tracks;
+    if (cancelled == 0) return;
+    pending_guide_on_ &= ~cancelled;
+    deferred_guide_off_ &= ~cancelled;
+    scope_started_mask_ &= ~cancelled;
+    programs_[active_program_].engine.cancelScopeNoteOn(cancelled);
+}
+
+void RealtimeEngineHost::onTickWrites(std::uint32_t started, SpectrumCapture* capture) noexcept {
+    const auto off = deferred_guide_off_ & ~pending_guide_on_;
+    deferred_guide_off_ &= ~off;
+    for (auto bits = off; bits != 0; bits &= bits - 1U) {
+        active_guide_notes_[std::countr_zero(bits)].active = false;
+    }
+    const auto on = started & pending_guide_on_;
+    pending_guide_on_ &= ~on;
+    for (auto bits = on; bits != 0; bits &= bits - 1U) {
+        const auto track = static_cast<std::uint8_t>(std::countr_zero(bits));
+        activateGuideNote(track, pending_guide_notes_[track]);
+    }
+    if (capture != nullptr && (on | off) != 0) capture->setGuideNote(currentGuideNote());
 }
 
 void RealtimeEngineHost::allNotesStopped() noexcept {
     ++scope_program_epoch_;
     active_guide_notes_.fill({});
+    pending_guide_on_ = 0;
+    deferred_guide_off_ = 0;
     scope_requested_mask_ = 0;
     scope_started_mask_ = 0;
     scope_layer_tracks_.fill(-1);
@@ -793,6 +833,8 @@ void RealtimeEngineHost::rejectFaultedNoteOn(std::uint8_t track) noexcept {
 }
 
 void RealtimeEngineHost::onSequenceFault(std::uint32_t tracks, SpectrumCapture* capture) noexcept {
+    pending_guide_on_ &= ~tracks;
+    deferred_guide_off_ &= ~tracks;
     scope_started_mask_ &= ~tracks;
     for (auto bits = tracks; bits != 0; bits &= bits - 1U) {
         const auto track = static_cast<std::uint8_t>(std::countr_zero(bits));
@@ -1070,27 +1112,52 @@ bool RealtimeEngineHost::servicePublishedProgram(std::uint64_t epoch, std::uint6
 }
 
 bool RealtimeEngineHost::realtimeNoteOn(
-    std::uint8_t track,
-    std::uint8_t midi_note) noexcept {
+    std::uint8_t track, std::uint8_t midi_note, bool immediate) noexcept {
     RealtimeAccess access(*this);
     if (!access) return false;
     auto& core = programs_[active_program_].engine;
-    if (!core.queueNoteOn(track, midi_note)) {
+    if (!core.queueNoteOn(track, midi_note, {}, immediate)) {
         if (core.session().sequenceFaulted(track)) rejectFaultedNoteOn(track);
         return false;
     }
-    noteStarted(track, midi_note);
+    if (immediate) {
+        const auto bit = 1U << track;
+        pending_guide_notes_[track] = midi_note;
+        pending_guide_on_ |= bit;
+        deferred_guide_off_ &= ~bit;
+        awaitScopeNoteOn(track);
+    } else {
+        noteStarted(track, midi_note);
+    }
     return true;
 }
 
-bool RealtimeEngineHost::realtimeNoteOff(std::uint8_t track) noexcept {
+bool RealtimeEngineHost::realtimeNoteOff(
+    std::uint8_t track, bool preserve_pending_on, bool* release_pending) noexcept {
+    if (release_pending) *release_pending = false;
     RealtimeAccess access(*this);
     if (!access) return false;
-    if (!programs_[active_program_].engine.session().queueKeyOff(track)) {
-        return false;
+    auto& session = programs_[active_program_].engine.session();
+    if (!session.queueKeyOff(track, preserve_pending_on)) return false;
+    if (release_pending) *release_pending = session.keyOffPending(track);
+    if (session.pendingShortNote(track)) {
+        deferred_guide_off_ |= (1U << track) & pending_guide_on_;
+    } else {
+        noteStopped(track);
     }
-    noteStopped(track);
     return true;
+}
+
+std::uint32_t RealtimeEngineHost::realtimeCancelPendingShortNotes(
+    std::uint32_t track_mask) noexcept {
+    RealtimeAccess access(*this);
+    if (!access) return 0;
+    const auto cancelled =
+        programs_[active_program_].engine.session().cancelPendingShortNotes(track_mask);
+    for (auto bits = cancelled; bits != 0; bits &= bits - 1U) {
+        noteStopped(static_cast<std::uint8_t>(std::countr_zero(bits)));
+    }
+    return cancelled;
 }
 
 bool RealtimeEngineHost::realtimeSilenceTrack(std::uint8_t track) noexcept {
@@ -1160,12 +1227,17 @@ RenderResult RealtimeEngineHost::renderAudio(
             spectrum_channels_enabled_.load(std::memory_order_acquire));
         capture = spectrum_capture_.get();
     }
-    const SequenceFaultObserver observer{
+    RenderTickObserver observer{
         this,
         [](void* context, std::uint32_t tracks, SpectrumCapture* capture) noexcept {
             static_cast<RealtimeEngineHost*>(context)->onSequenceFault(tracks, capture);
         },
     };
+    if ((pending_guide_on_ | deferred_guide_off_) != 0) {
+        observer.after_writes = [](void* context, std::uint32_t started, SpectrumCapture* capture) noexcept {
+            static_cast<RealtimeEngineHost*>(context)->onTickWrites(started, capture);
+        };
+    }
     RenderResult result{};
     // Preserve every completed window even when a host callback spans several
     // ticks. Commands and capture context are serviced once for the whole call.

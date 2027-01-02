@@ -7,10 +7,10 @@
 namespace mgstc::engine {
 
 bool EngineCore::queueNoteOn(std::uint8_t track, std::uint8_t midi_note,
-    std::optional<std::uint64_t> output_token) noexcept {
+    std::optional<std::uint64_t> output_token, bool immediate) noexcept {
     const auto token = output_token ? *output_token
         : (output_backend_ != nullptr ? output_backend_->captureNoteToken() : 0);
-    if (!session_.queueNoteOn(track, midi_note)) return false;
+    if (!session_.queueNoteOn(track, midi_note, immediate)) return false;
     if (output_backend_ != nullptr) output_backend_->noteQueued(track, token);
     return true;
 }
@@ -53,6 +53,12 @@ void EngineCore::awaitScopeNoteOn(std::uint8_t track) noexcept {
     scope_waiting_generations_[track] = session_.noteStartGeneration(track);
     scope_track_mask_ &= ~bit;
     resetScopeCapture();
+}
+
+void EngineCore::cancelScopeNoteOn(std::uint32_t tracks) noexcept {
+    const auto cancelled = scope_waiting_track_mask_ & tracks;
+    scope_waiting_track_mask_ &= ~cancelled;
+    scope_requested_track_mask_ &= ~cancelled;
 }
 
 bool EngineCore::setGains(MixerGains gains) noexcept {
@@ -103,7 +109,7 @@ bool EngineCore::takeOpllScopeFrame(
 RenderResult EngineCore::render(
     std::span<float> interleaved_stereo,
     SpectrumCapture* capture,
-    SequenceFaultObserver observer) noexcept {
+    RenderTickObserver observer) noexcept {
     RenderResult result{};
     if ((interleaved_stereo.size() % 2) != 0) {
         std::fill(interleaved_stereo.begin(), interleaved_stereo.end(), 0.0F);
@@ -137,8 +143,8 @@ RenderResult EngineCore::render(
                 scope_waiting_track_mask_ &= ~new_faults;
                 scope_track_mask_ &= ~new_faults;
                 opll_scope_completed_.captured_track_mask &= ~new_faults;
-                if (observer.notify != nullptr)
-                    observer.notify(observer.context, new_faults, capture);
+                if (observer.sequence_fault != nullptr)
+                    observer.sequence_fault(observer.context, new_faults, capture);
             }
             if (!result.tick_result.ok()) {
                 std::fill(
@@ -150,13 +156,13 @@ RenderResult EngineCore::render(
                 result.frames = frame;
                 return result;
             }
-            if (remote_output) {
-                std::uint32_t new_note_tracks = 0;
+            std::uint32_t new_note_tracks = 0;
+            if (remote_output || observer.after_writes != nullptr) {
                 for (std::uint8_t track = 0; track < RuntimeSession::kTrackCount; ++track)
                     if (previous_notes[track] != session_.noteStartGeneration(track))
                         new_note_tracks |= 1U << track;
-                output_backend_->beginTick(new_note_tracks);
             }
+            if (remote_output) output_backend_->beginTick(new_note_tracks);
             if (!writeActiveRegisters(session_.writes())) {
                 session_.retryFailedFaultMutes();
                 std::fill(
@@ -168,6 +174,8 @@ RenderResult EngineCore::render(
                 result.frames = frame;
                 return result;
             }
+            if (observer.after_writes != nullptr)
+                observer.after_writes(observer.context, new_note_tracks, capture);
             const auto previous_mask = scope_track_mask_;
             for (auto bits = scope_waiting_track_mask_; bits != 0; bits &= bits - 1U) {
                 const auto track = std::countr_zero(bits);

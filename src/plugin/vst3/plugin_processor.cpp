@@ -301,6 +301,7 @@ void MgstcAudioProcessor::resetPlaybackState(bool hard_stop) noexcept {
         engine_.realtimeStop();
     }
     track_state_.fill(TrackLayerState::Inactive);
+    immediate_on_frames_.fill(kNoImmediateOnFrame);
     note_on_log_size_ = 0;
 }
 
@@ -1131,10 +1132,11 @@ void MgstcAudioProcessor::noteOff(std::uint8_t midi_note, int channel) noexcept 
     if (!voice) {
         return;
     }
-    stopVoice(*voice, false);
+    stopVoice(*voice, false, true);
 }
 
-void MgstcAudioProcessor::stopTrack(std::uint8_t track, bool hard) noexcept {
+void MgstcAudioProcessor::stopTrack(
+    std::uint8_t track, bool hard, bool allow_short_note) noexcept {
     if (!validPhysicalTrack(track)) {
         return;
     }
@@ -1150,17 +1152,25 @@ void MgstcAudioProcessor::stopTrack(std::uint8_t track, bool hard) noexcept {
             opll_silence_due_[track] = 0;
             static_cast<void>(engine_.realtimeSilenceTrack(track));
         } else {
-            static_cast<void>(engine_.realtimeNoteOff(track));
-            armOpllKeyoffSilence(track);
+            const auto on_frame = immediate_on_frames_[track];
+            const bool preserve_pending_on = allow_short_note
+                && on_frame != kNoImmediateOnFrame && on_frame < engine_frame_position_;
+            bool release_pending = false;
+            if (engine_.realtimeNoteOff(track, preserve_pending_on, &release_pending)
+                && release_pending) {
+                armOpllKeyoffSilence(track);
+            }
         }
+        immediate_on_frames_[track] = kNoImmediateOnFrame;
         track_state_[track] = TrackLayerState::Inactive;
         break;
     }
 }
 
-void MgstcAudioProcessor::stopVoice(std::uint8_t voice, bool hard) noexcept {
+void MgstcAudioProcessor::stopVoice(
+    std::uint8_t voice, bool hard, bool allow_short_note) noexcept {
     for (const auto& binding : activePlan().audible_layers) {
-        stopTrack(activePlan().physicalTrack(binding, voice), hard);
+        stopTrack(activePlan().physicalTrack(binding, voice), hard, allow_short_note);
     }
     scheduler_.cancelVoice(voice);
 }
@@ -1171,16 +1181,22 @@ void MgstcAudioProcessor::startVoice(
     std::array<std::int8_t, mgstc::engine::RuntimeSession::kTrackCount> scope_tracks{};
     scope_tracks.fill(-1);
     std::uint32_t scope_mask{};
+    std::uint32_t voice_tracks{};
     const auto faulted = engine_.realtimeSequenceFaultMask();
     for (const auto& binding : activePlan().audible_layers) {
         const auto track = activePlan().physicalTrack(binding, voice);
-        if (binding.layer_index < scope_tracks.size() && validPhysicalTrack(track)
+        if (!validPhysicalTrack(track)) continue;
+        voice_tracks |= 1U << track;
+        if (binding.layer_index < scope_tracks.size()
             && (faulted & (std::uint32_t{1} << track)) == 0
             && mgstc::engine::transposedMidiNote(midi_note, binding.relative_semitones)) {
             scope_tracks[binding.layer_index] = static_cast<std::int8_t>(track);
             scope_mask |= 1U << track;
         }
     }
+    // A freed DAW voice may still have a saved short note. A new assignment
+    // supersedes it even when a layer is delayed or transposes out of range.
+    cancelPendingShortNotes(voice_tracks);
     // Preserve the previous capture on a fault-only retrigger.
     if (scope_mask != 0 || faulted == 0) {
         engine_.realtimeSetScopeSelection(scope_mask,
@@ -1199,7 +1215,7 @@ void MgstcAudioProcessor::startVoice(
         const auto delay_frames =
             delayMillisecondsToEngineFrames(binding.start_delay_ms);
         if (delay_frames == 0) {
-            startLayer(track, *note);
+            startLayer(track, *note, true);
             continue;
         }
         auto due = engine_frame_position_;
@@ -1227,13 +1243,13 @@ void MgstcAudioProcessor::fireDueLayers(std::uint64_t frame) noexcept {
         if (track_state_[event.physical_track] != TrackLayerState::Pending) {
             continue;
         }
-        startLayer(event.physical_track, event.midi_note);
+        startLayer(event.physical_track, event.midi_note, false);
     }
 }
 
 void MgstcAudioProcessor::startLayer(
-    std::uint8_t track, std::uint8_t midi_note) noexcept {
-    if (!engine_.realtimeNoteOn(track, midi_note)) {
+    std::uint8_t track, std::uint8_t midi_note, bool immediate) noexcept {
+    if (!engine_.realtimeNoteOn(track, midi_note, immediate)) {
         // takeDueAt already removed the event. A rejected retrigger can
         // also leave a previously accepted active note on the track.
         if (track_state_[track] == TrackLayerState::Pending) {
@@ -1242,6 +1258,7 @@ void MgstcAudioProcessor::startLayer(
         return;
     }
     opll_silence_due_[track] = 0;
+    immediate_on_frames_[track] = immediate ? engine_frame_position_ : kNoImmediateOnFrame;
     track_state_[track] = TrackLayerState::Active;
     recordNoteOn(track, midi_note);
 }
@@ -1254,6 +1271,7 @@ void MgstcAudioProcessor::reconcileSequenceFaults() noexcept {
     for (std::uint8_t track = 0; track < track_state_.size(); ++track) {
         if ((faulted & (std::uint32_t{1} << track)) == 0) continue;
         opll_silence_due_[track] = 0;
+        immediate_on_frames_[track] = kNoImmediateOnFrame;
         if (track_state_[track] == TrackLayerState::Active) {
             track_state_[track] = TrackLayerState::Inactive;
         }
@@ -1273,7 +1291,17 @@ void MgstcAudioProcessor::recordNoteOn(
     };
 }
 
+void MgstcAudioProcessor::cancelPendingShortNotes(std::uint32_t track_mask) noexcept {
+    const auto canceled = engine_.realtimeCancelPendingShortNotes(track_mask);
+    for (std::uint8_t track = 8; track < opll_silence_due_.size(); ++track) {
+        if ((canceled & (1U << track)) != 0) {
+            opll_silence_due_[track] = 0;
+        }
+    }
+}
+
 void MgstcAudioProcessor::allNotesOff() noexcept {
+    cancelPendingShortNotes(UINT32_MAX);
     waiting_count_ = 0;
     held_notes_.fill(0);
     retired_notes_.fill(0);

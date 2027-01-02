@@ -1018,6 +1018,214 @@ void testEngineCoreRetriesSequenceFaultMuteAfterChipWriteError() {
               << " retry_tick=" << recovered.tick_result.tick << " mute_writes=1 final_r8=0\n";
 }
 
+void configureShortNoteTestTrack(RuntimeSession& session, std::uint8_t track) {
+    REQUIRE_EQ(session.setSequenceEnvelope(track, {0x40, 0x0F, 0x60}), true);
+    if (track == 3) {
+        std::array<std::uint8_t, 32> wave{};
+        for (std::size_t i = 0; i < wave.size(); ++i) {
+            wave[i] = i < 16 ? 100 : 156;
+        }
+        REQUIRE_EQ(session.mapper().defineSccPatch(15, wave), MapError::None);
+        REQUIRE_EQ(session.setTrackPatch(track, 15), true);
+    } else if (track == 8) {
+        REQUIRE_EQ(session.setTrackPatch(track, 1), true);
+    }
+}
+
+void testDirectShortNoteTickBoundaries() {
+    struct Timing {
+        std::uint32_t on;
+        std::uint32_t off;
+        std::uint32_t key_on;  // zero for cancelled notes
+        std::uint32_t key_off;
+    };
+    constexpr std::array timings{
+        Timing{100, 200, 800, 1600},
+        Timing{100, 100, 0, 0},
+        Timing{799, 799, 0, 0},
+        Timing{798, 799, 800, 1600},
+        Timing{799, 800, 800, 1600},
+        Timing{800, 801, 800, 1600},
+        Timing{100, 900, 800, 1600},
+        Timing{100, 2500, 800, 3200},
+    };
+    constexpr auto tick_frames = TickClock::kFramesPerTick;
+    for (const auto track : {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{8}}) {
+        const auto chip = track == 0 ? ChipId::Psg : track == 3 ? ChipId::Scc : ChipId::Opll;
+        for (const auto& timing : timings) {
+            auto core = std::make_unique<EngineCore>();
+            auto& session = core->session();
+            session.gateUntilNoteOn();
+            configureShortNoteTestTrack(session, track);
+            core->setOpllScopeEnabled(true);
+            core->setScopeSelection(1U << track, 1);
+            auto scope = std::make_unique<OpllScopeFrame>();
+            std::array<float, tick_frames * 2> pcm{};
+            std::uint32_t key_on_frame = 0;
+            std::uint32_t key_off_frame = 0;
+            float held_peak = 0;
+            for (std::uint32_t frame = 0; frame < 5 * tick_frames;) {
+                if (frame == timing.on) {
+                    REQUIRE_EQ(core->queueNoteOn(track, 60, {}, true), true);
+                }
+                if (frame == timing.off) {
+                    REQUIRE_EQ(session.queueKeyOff(track, timing.off > timing.on), true);
+                    if (timing.key_on >= frame && timing.key_on != 0) {
+                        REQUIRE_EQ(session.hasRealtimeWork(), true);
+                        REQUIRE_EQ(session.noteStartGeneration(track), 0U);
+                    }
+                }
+                const auto next_tick = (frame / tick_frames + 1) * tick_frames;
+                auto next = next_tick;
+                if (timing.on > frame) next = std::min(next, timing.on);
+                if (timing.off > frame) next = std::min(next, timing.off);
+                const auto rendered = core->render(std::span(pcm).first((next - frame) * 2));
+                REQUIRE_EQ(rendered.ok(), true);
+                REQUIRE_EQ(rendered.frames, next - frame);
+                if (frame % tick_frames == 0) {
+                    REQUIRE_EQ(rendered.tick_result.tick, frame / tick_frames);
+                    for (const auto& write : session.writes()) {
+                        if (write.track != track || write.chip != chip) continue;
+                        REQUIRE_EQ(write.tick, frame / tick_frames);
+                        const bool on = track == 0
+                            ? write.reason == WriteReason::Volume && write.address == 8 && write.value == 15
+                            : write.reason == WriteReason::KeyOn
+                                && (track == 3 ? write.port == 3 && (write.value & 1) != 0
+                                               : write.address == 0x20 && (write.value & 0x10) != 0);
+                        const bool off = track == 0
+                            ? write.reason == WriteReason::Volume && write.address == 8 && write.value == 0
+                            : track == 3
+                                ? write.reason == WriteReason::Volume && write.port == 2
+                                    && write.address == 0 && write.value == 0
+                                : write.reason == WriteReason::KeyOff && write.address == 0x20
+                                    && (write.value & 0x10) == 0;
+                        if (on) {
+                            REQUIRE_EQ(timing.key_on != 0 && frame >= timing.key_on && frame < timing.key_off, true);
+                            if (key_on_frame == 0) key_on_frame = frame;
+                        }
+                        if (off && key_on_frame != 0) {
+                            REQUIRE_EQ(frame, timing.key_off);
+                            key_off_frame = frame;
+                        }
+                    }
+                    if (timing.key_off != 0 && frame >= timing.key_off) {
+                        REQUIRE_EQ(session.hasRealtimeWork(), false);
+                    }
+                }
+                if (next == next_tick) {
+                    REQUIRE_EQ(core->takeOpllScopeFrame(*scope), true);
+                    REQUIRE_EQ(scope->captured_track_mask, 1U << track);
+                    REQUIRE_EQ(scope->sample_end, next_tick);
+                    float peak = 0;
+                    for (float sample : scope->physical_samples[track]) {
+                        peak = std::max(peak, std::abs(sample));
+                    }
+                    if (timing.key_on == 0 || next_tick <= timing.key_on) {
+                        REQUIRE_EQ(peak < 0.00001F, true);
+                    } else if (next_tick <= timing.key_off) {
+                        REQUIRE_EQ(peak > 0.001F, true);
+                        held_peak = std::max(held_peak, peak);
+                    }
+                }
+                frame = next;
+            }
+            REQUIRE_EQ(key_on_frame, timing.key_on);
+            REQUIRE_EQ(key_off_frame, timing.key_off);
+            const auto generation = session.noteStartGeneration(track);
+            REQUIRE_EQ(generation, timing.key_on == 0 ? 0U : 1U);
+            REQUIRE_EQ(session.hasRealtimeWork(), false);
+            std::cout << "short_note_tick track=" << +track
+                      << " input_on=" << timing.on << " input_off=" << timing.off
+                      << " key_on_frame=" << key_on_frame << " key_off_frame=" << key_off_frame
+                      << " physical_pcm_peak=" << held_peak << " generation=" << generation << '\n';
+        }
+    }
+}
+
+void testDirectShortNoteCancellationAndRetrigger() {
+    enum class AfterOff { Cancel, Mute, Reset, Retrigger, Fault };
+    for (const auto action :
+         {AfterOff::Cancel, AfterOff::Mute, AfterOff::Reset, AfterOff::Retrigger, AfterOff::Fault}) {
+        auto core = std::make_unique<EngineCore>();
+        auto& session = core->session();
+        session.gateUntilNoteOn();
+        REQUIRE_EQ(session.setSequenceEnvelope(0, action == AfterOff::Fault
+                    ? std::vector<std::uint8_t>{0x40, 0x60}
+                    : std::vector<std::uint8_t>{0x40, 0x0F, 0x60}), true);
+        std::array<float, TickClock::kFramesPerTick * 2> pcm{};
+        REQUIRE_EQ(core->render(std::span(pcm).first(200)).ok(), true);
+        REQUIRE_EQ(core->queueNoteOn(0, 60, {}, true), true);
+        REQUIRE_EQ(core->render(std::span(pcm).first(200)).ok(), true);
+        REQUIRE_EQ(session.queueKeyOff(0, true), true);
+        REQUIRE_EQ(session.hasRealtimeWork(), true);
+        switch (action) {
+        case AfterOff::Cancel:
+            static_cast<void>(session.cancelPendingShortNotes(1U));
+            break;
+        case AfterOff::Mute:
+            REQUIRE_EQ(session.forceMuteTrack(0), true);
+            break;
+        case AfterOff::Reset:
+            core->hardReset();
+            break;
+        case AfterOff::Retrigger:
+            REQUIRE_EQ(core->queueNoteOn(0, 67, {}, true), true);
+            break;
+        case AfterOff::Fault:
+            break;
+        }
+        REQUIRE_EQ(core->render(std::span(pcm).first(1200)).ok(), true);
+        for (int tick = 0; tick < 2; ++tick) {
+            REQUIRE_EQ(core->render(pcm).ok(), true);
+        }
+        const auto peak = std::ranges::any_of(pcm, [](float sample) {
+            return std::abs(sample) > 0.001F;
+        });
+        REQUIRE_EQ(peak, action == AfterOff::Retrigger);
+        const auto expected_onsets =
+            action == AfterOff::Retrigger || action == AfterOff::Fault ? 1U : 0U;
+        REQUIRE_EQ(session.noteStartGeneration(0), expected_onsets);
+        REQUIRE_EQ(session.hasRealtimeWork(), action == AfterOff::Retrigger);
+        REQUIRE_EQ(session.sequenceFaulted(0), action == AfterOff::Fault);
+        if (action == AfterOff::Retrigger) {
+            REQUIRE_EQ(session.queueKeyOff(0), true);
+            REQUIRE_EQ(core->render(pcm).ok(), true);
+            REQUIRE_EQ(session.hasRealtimeWork(), false);
+        }
+    }
+}
+
+void testDirectRateShortNoteRequiresPositiveLength() {
+    struct Input {
+        bool direct;
+        bool positive_length;
+    };
+    for (const auto input : {Input{true, false}, Input{true, true}}) {
+        auto core = std::make_unique<EngineCore>();
+        auto& session = core->session();
+        session.gateUntilNoteOn();
+        REQUIRE_EQ(session.setRateEnvelope(0, {255, 0, 0, 255, 0, 255}), true);
+        std::array<float, TickClock::kFramesPerTick * 2> pcm{};
+        REQUIRE_EQ(core->render(std::span(pcm).first(200)).ok(), true);
+        REQUIRE_EQ(core->queueNoteOn(0, 60, {}, input.direct), true);
+        if (input.positive_length) {
+            REQUIRE_EQ(core->render(std::span(pcm).first(200)).ok(), true);
+        }
+        REQUIRE_EQ(session.queueKeyOff(0, input.positive_length), true);
+        const auto remaining_frames = TickClock::kFramesPerTick - (input.positive_length ? 200 : 100);
+        REQUIRE_EQ(core->render(std::span(pcm).first(remaining_frames * 2)).ok(), true);
+        REQUIRE_EQ(session.noteStartGeneration(0), 0U);
+        REQUIRE_EQ(core->render(pcm).ok(), true);
+        const bool audible = std::ranges::any_of(pcm, [](float sample) {
+            return std::abs(sample) > 0.001F;
+        });
+        const bool rescued = input.direct && input.positive_length;
+        REQUIRE_EQ(audible, rescued);
+        REQUIRE_EQ(session.noteStartGeneration(0), rescued ? 1U : 0U);
+        if (!rescued) REQUIRE_EQ(session.hasRealtimeWork(), false);
+    }
+}
+
 void testOneCountSustainLoopFormatsHoldInsideBrackets() {
     using namespace mgstc::engine;
     auto layer = defaultCompositeTimbre().layers.front();
@@ -13162,6 +13370,9 @@ int main(int argc, char** argv) {
         {"RuntimeSequenceFaultLatchesOnlyFailedTrack", testRuntimeSequenceFaultLatchesOnlyFailedTrack},
         {"RuntimeSequenceFaultRetriesMuteAfterBufferOverflow", testRuntimeSequenceFaultRetriesMuteAfterBufferOverflow},
         {"RuntimeSequenceFaultMutesAfterSharedRegisterWrites", testRuntimeSequenceFaultMutesAfterSharedRegisterWrites},
+        {"DirectShortNoteTickBoundaries", testDirectShortNoteTickBoundaries},
+        {"DirectShortNoteCancellationAndRetrigger", testDirectShortNoteCancellationAndRetrigger},
+        {"DirectRateShortNoteRequiresPositiveLength", testDirectRateShortNoteRequiresPositiveLength},
         {"EngineCoreRetriesSequenceFaultMuteAfterChipWriteError", testEngineCoreRetriesSequenceFaultMuteAfterChipWriteError},
         {"OneCountSustainLoopFormatsHoldInsideBrackets",
          testOneCountSustainLoopFormatsHoldInsideBrackets},

@@ -203,9 +203,11 @@ public:
     // Audio thread only. Direct RuntimeSession note ops on the active
     // program. Not routed through EngineCommand SPSC.
     [[nodiscard]] bool realtimeNoteOn(
-        std::uint8_t track,
-        std::uint8_t midi_note) noexcept;
-    [[nodiscard]] bool realtimeNoteOff(std::uint8_t track) noexcept;
+        std::uint8_t track, std::uint8_t midi_note, bool immediate = false) noexcept;
+    [[nodiscard]] bool realtimeNoteOff(
+        std::uint8_t track, bool preserve_pending_on = false,
+        bool* release_pending = nullptr) noexcept;
+    std::uint32_t realtimeCancelPendingShortNotes(std::uint32_t track_mask = ~0U) noexcept;
     [[nodiscard]] bool realtimeSilenceTrack(std::uint8_t track) noexcept;
     [[nodiscard]] bool realtimeSequenceFaulted(std::uint8_t track) const noexcept;
     [[nodiscard]] std::uint32_t realtimeSequenceFaultMask() const noexcept;
@@ -296,6 +298,10 @@ private:
     void applyOutputRouting(bool changed = true) noexcept;
     void applyOutputRouting(EngineCore& engine) noexcept;
     void noteStarted(std::uint8_t track, std::uint8_t note) noexcept;
+    void activateGuideNote(std::uint8_t track, std::uint8_t note) noexcept;
+    void awaitScopeNoteOn(std::uint8_t track) noexcept;
+    void cancelPendingGuideOn(std::uint32_t tracks) noexcept;
+    void onTickWrites(std::uint32_t started, SpectrumCapture* capture) noexcept;
     void noteStopped(std::uint8_t track) noexcept;
     void allNotesStopped() noexcept;
     SpectrumGuideNote currentGuideNote() const noexcept;
@@ -342,6 +348,10 @@ private:
     MixerGains current_gains_{};
     std::array<ActiveGuideNote, RuntimeSession::kTrackCount>
         active_guide_notes_{};
+    std::array<std::uint8_t, RuntimeSession::kTrackCount> pending_guide_notes_{};
+    std::uint32_t pending_guide_on_{};
+    // Includes notes awaiting their first tick, then their deferred key-off.
+    std::uint32_t deferred_guide_off_{};
     std::atomic<bool> spectrogram_capture_enabled_{false};
     std::uint64_t guide_note_order_{};
     std::uint8_t last_guide_note_{60};

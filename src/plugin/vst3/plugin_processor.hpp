@@ -260,12 +260,15 @@ private:
     std::atomic<bool> daw_busy_{false};
     std::array<bool, 3> plan_audition_{};
     void noteOff(std::uint8_t midi_note, int channel) noexcept;
-    void stopVoice(std::uint8_t voice, bool hard) noexcept;
-    void stopTrack(std::uint8_t track, bool hard) noexcept;
+    void stopVoice(std::uint8_t voice, bool hard,
+        bool allow_short_note = false) noexcept;
+    void stopTrack(std::uint8_t track, bool hard, bool allow_short_note) noexcept;
     void startVoice(std::uint8_t voice, std::uint8_t midi_note) noexcept;
     void fireDueLayers(std::uint64_t frame) noexcept;
-    void startLayer(std::uint8_t track, std::uint8_t midi_note) noexcept;
+    void startLayer(std::uint8_t track, std::uint8_t midi_note,
+        bool immediate) noexcept;
     void reconcileSequenceFaults() noexcept;
+    void cancelPendingShortNotes(std::uint32_t track_mask) noexcept;
     void recordNoteOn(
         std::uint8_t physical_track,
         std::uint8_t midi_note) noexcept;
@@ -430,6 +433,9 @@ private:
     mgstc::audio::StereoSampleRateConverter src_{};
     std::array<TrackLayerState, LayerDelayScheduler::kPhysicalTrackCount>
         track_state_{};
+    static constexpr auto kNoImmediateOnFrame = UINT64_MAX;
+    std::array<std::uint64_t, LayerDelayScheduler::kPhysicalTrackCount>
+        immediate_on_frames_{};
     std::array<NoteOnLogEntry, 64> note_on_log_{};
     std::size_t note_on_log_size_{};
     std::uint64_t engine_frame_position_{};

@@ -103,9 +103,18 @@ public:
         std::uint8_t noise) noexcept;
     [[nodiscard]] bool queueNoteOn(
         std::uint8_t track,
-        std::uint8_t midi_note) noexcept;
+        std::uint8_t midi_note, bool immediate = false) noexcept;
     [[nodiscard]] bool queueKeyOn(std::uint8_t track) noexcept;
-    [[nodiscard]] bool queueKeyOff(std::uint8_t track) noexcept;
+    // Only direct MIDI has effective frame times to prove positive duration.
+    [[nodiscard]] bool queueKeyOff(
+        std::uint8_t track, bool preserve_pending_on = false) noexcept;
+    [[nodiscard]] bool keyOffPending(std::uint8_t track) const noexcept {
+        return track < kTrackCount && (pending_keys_[track] == PendingKey::Off || pendingShortNote(track));
+    }
+    [[nodiscard]] bool pendingShortNote(std::uint8_t track) const noexcept {
+        return track < kTrackCount && pending_keys_[track] == PendingKey::OnThenOff;
+    }
+    std::uint32_t cancelPendingShortNotes(std::uint32_t track_mask) noexcept;
     // Force the track silent (e.g. OPLL RR=0, or editor stop).
     [[nodiscard]] bool forceMuteTrack(std::uint8_t track) noexcept;
 
@@ -151,6 +160,8 @@ private:
     enum class PendingKey : std::uint8_t {
         None,
         On,
+        ImmediateOn,
+        OnThenOff,
         Off,
     };
 

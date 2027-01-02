@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <initializer_list>
 #include <limits>
 #include <numbers>
 #include <span>
@@ -10647,7 +10648,315 @@ void testSequenceFaultQuarantinesVst3Layer() {
     }
 }
 
-// Render the product's normal MIDI and editor preview paths at the native rate.
+struct ShortNoteMidiEvent {
+    int host_frame;
+    juce::MidiMessage message;
+};
+
+ShortNoteMidiEvent shortNoteOn(int frame, int note = 60) {
+    return {frame, juce::MidiMessage::noteOn(1, note, static_cast<juce::uint8>(100))};
+}
+
+ShortNoteMidiEvent shortNoteOff(int frame, int note = 60) {
+    return {frame, juce::MidiMessage::noteOff(1, note)};
+}
+
+mgstc::engine::CompositeTimbre shortNoteTimbre(mgstc::engine::TimbreSource source) {
+    using namespace mgstc::engine;
+    auto sound = source == TimbreSource::Psg ? psgOnlyTimbre()
+        : source == TimbreSource::Scc ? sccOnlyTimbre() : opllOnlyTimbre();
+    auto& layer = sound.layers.front();
+    layer.volume = 15;
+    layer.relative_semitones = 0;
+    layer.start_delay_value = 0;
+    layer.key_off_hang = 0;
+    layer.timbre_automation.clear();
+    layer.pitch_envelope.events.clear();
+    layer.volume_envelope.kind = EnvelopeKind::Sequence;
+    layer.volume_envelope.events = {
+        {.kind = EnvelopeEventKind::Volume, .value = 15, .count = 0},
+    };
+    layer.envelope_timeline = {.length_counts = 1, .loop_start_count = 0, .loop_end_count = 1};
+    return sound;
+}
+
+struct ShortNoteCapture {
+    std::vector<float> pcm;
+    std::uint64_t first_physical_frame_end{};
+    double physical_peak{};
+    bool captured_track{};
+    bool pending_after_first_block{};
+    bool audition_blocked_after_first_block{};
+    bool audition_resumed{};
+    bool idle{};
+};
+
+ShortNoteCapture renderShortNoteMidi(
+    const mgstc::engine::CompositeTimbre& sound,
+    std::uint32_t rate, bool offline, int block_size,
+    std::initializer_list<ShortNoteMidiEvent> events,
+    bool check_audition = false) {
+    using namespace mgstc::engine;
+    ProgramMetricHost host;
+    auto& processor = host.processor;
+    require(processor.replacePluginState(documentFrom(sound, 0, {})),
+        "load the short-note fixture through the normal Program path");
+    processor.setNonRealtime(offline);
+    processor.prepareToPlay(rate, block_size);
+    processor.editorRetainCompositeScope();
+    const auto track = Access::plan(processor).physicalTrack(0, 0);
+    require(track < RuntimeSession::kTrackCount, "the fixture must map its first layer");
+    const auto track_bit = std::uint32_t{1} << track;
+    auto scope = std::make_unique<OpllScopeFrame>();
+    std::uint64_t cursor{};
+    ShortNoteCapture result;
+    // Long enough for the selected programs' key-off to run and for SRC history
+    // to be included when comparing the entire output to the timed reference.
+    const int total_frames = 4'096;
+    result.pcm.reserve(total_frames);
+    for (int start = 0; start < total_frames; start += block_size) {
+        const int frames = std::min(block_size, total_frames - start);
+        for (const auto& event : events) {
+            if (event.host_frame >= start && event.host_frame < start + frames) {
+                host.midi.addEvent(event.message, event.host_frame - start);
+            }
+        }
+        host.render(frames);
+        const auto* samples = host.buffer.getReadPointer(0);
+        result.pcm.insert(result.pcm.end(), samples, samples + frames);
+        if (start == 0) {
+            result.pending_after_first_block = Access::hasRealtimeWork(processor);
+            result.audition_blocked_after_first_block = !processor.editorAuditionBlockReason().empty();
+        }
+        while (processor.editorPollCompositeScope(*scope, cursor)) {
+            if ((scope->captured_track_mask & track_bit) == 0) continue;
+            result.captured_track = true;
+            double peak = 0.0;
+            for (const float sample : scope->physical_samples[track]) {
+                peak = std::max(peak, std::abs(static_cast<double>(sample)));
+            }
+            if (peak > 0.001 && result.first_physical_frame_end == 0) {
+                result.first_physical_frame_end = scope->sample_end;
+                require(scope->track_note_generation[track] != 0,
+                    "physical scope PCM belongs to a started track");
+            }
+            result.physical_peak = std::max(result.physical_peak, peak);
+        }
+    }
+    result.idle = !Access::hasRealtimeWork(processor)
+        && Access::scheduler(processor).pendingCount() == 0;
+    if (check_audition) {
+        const auto pcm = createProgramMetricPcm();
+        result.audition_resumed = processor.editorAuditionBlockReason().empty()
+            && processor.editorPlayPcmPreview(pcm, 0, pcm->mono_samples.size(), 1.0f)
+            && host.render() > 0.2;
+        processor.editorStopPcmPreview();
+    }
+    processor.editorReleaseCompositeScope();
+    return result;
+}
+
+void checkShortNotePcm(
+    const ShortNoteCapture& actual, const ShortNoteCapture& reference,
+    int expected_first_frame_end, const char* context) {
+    require(actual.pcm.size() == reference.pcm.size(), "equal host render lengths");
+    double pcm_error = 0.0;
+    for (std::size_t index = 0; index < actual.pcm.size(); ++index) {
+        pcm_error = std::max(pcm_error,
+            std::abs(static_cast<double>(actual.pcm[index]) - reference.pcm[index]));
+    }
+    std::printf("short_note_vst3 %s first_scope_end=%llu reference_scope_end=%llu "
+                "physical_peak=%.8f host_peak=%.8f pcm_error=%.10f\n",
+        context, static_cast<unsigned long long>(actual.first_physical_frame_end),
+        static_cast<unsigned long long>(reference.first_physical_frame_end),
+        actual.physical_peak, peakOf(actual.pcm), pcm_error);
+    require(pcm_error < 1.0e-6, "host PCM must match the explicit tick-boundary reference, including key-off");
+    if (expected_first_frame_end == 0) {
+        require(!actual.captured_track && !reference.captured_track && peakOf(actual.pcm) == 0.0,
+            "a cancelled note produces neither physical scope nor host audio");
+    } else {
+        require(actual.first_physical_frame_end == static_cast<std::uint64_t>(expected_first_frame_end)
+                && reference.first_physical_frame_end == actual.first_physical_frame_end
+                && actual.physical_peak > 0.001 && peakOf(actual.pcm) > 0.001,
+            "the intended source produces physical PCM in the first expected ENV tick");
+    }
+}
+
+void testVst3ShortNoteMinimumTick() {
+    using namespace mgstc::engine;
+    struct Case {
+        int on;
+        int off;
+        int expected_on;
+        int expected_off;
+        int host_block;
+    };
+    const auto psg = shortNoteTimbre(TimbreSource::Psg);
+    constexpr std::array cases{
+        Case{100, 200, 800, 1600, 256},
+        Case{100, 200, 800, 1600, 128},
+        Case{100, 100, 0, 0, 256},
+        Case{799, 799, 0, 0, 256},
+        Case{798, 799, 800, 1600, 256},
+        Case{799, 800, 800, 1600, 256},
+        Case{800, 801, 800, 1600, 256},
+        Case{100, 900, 800, 1600, 256},
+        Case{100, 2020, 800, 2400, 256},
+    };
+    for (const auto& test : cases) {
+        const bool check_audition = test.on == 100 && test.off == 200 && test.host_block == 256;
+        const auto actual = renderShortNoteMidi(psg, 48'000, false, test.host_block,
+            {shortNoteOn(test.on), shortNoteOff(test.off)}, check_audition);
+        const auto reference = test.expected_off == 0
+            ? renderShortNoteMidi(psg, 48'000, false, test.host_block, {})
+            : renderShortNoteMidi(psg, 48'000, false, test.host_block,
+                {shortNoteOn(test.expected_on), shortNoteOff(test.expected_off)});
+        const auto context = "48k PSG on=" + std::to_string(test.on)
+            + " off=" + std::to_string(test.off) + " block=" + std::to_string(test.host_block)
+            + " expected_on=" + std::to_string(test.expected_on)
+            + " expected_off=" + std::to_string(test.expected_off);
+        checkShortNotePcm(actual, reference, test.expected_off == 0 ? 0 : test.expected_on + 800, context.c_str());
+        require(actual.idle, "completed or cancelled PSG notes leave no render work");
+        if (check_audition) {
+            require(actual.pending_after_first_block && actual.audition_blocked_after_first_block
+                    && actual.audition_resumed,
+                "the pre-tick note blocks audition until its scheduled off runs, then preview plays");
+        }
+    }
+
+    for (const auto source : {TimbreSource::Scc, TimbreSource::Opll}) {
+        const auto sound = shortNoteTimbre(source);
+        const auto actual = renderShortNoteMidi(sound, 48'000, false, 256,
+            {shortNoteOn(100), shortNoteOff(200)});
+        const auto reference = renderShortNoteMidi(sound, 48'000, false, 256,
+            {shortNoteOn(800), shortNoteOff(1600)});
+        checkShortNotePcm(actual, reference, 1600,
+            source == TimbreSource::Scc ? "48k SCC on=100 off=200" : "48k OPLL on=100 off=200");
+    }
+
+    for (const auto rate : {44'100U, 48'000U}) {
+        const bool src = rate == 44'100;
+        const int tick_host = src ? 735 : 800;
+        const int short_on = src ? 92 : 100;
+        const int short_off = src ? 184 : 200;
+        require(hostFrameToEngineFrame(tick_host, rate) == 800
+                && hostFrameToEngineFrame(2 * tick_host, rate) == 1600
+                && hostFrameToEngineFrame(short_on, rate) < hostFrameToEngineFrame(short_off, rate),
+            "the absolute host/source mapping places the reference at exact ENV boundaries");
+        for (const bool offline : {false, true}) {
+            if (rate == 48'000 && !offline) continue; // Covered by the native boundary matrix.
+            const auto actual = renderShortNoteMidi(psg, rate, offline, 128,
+                {shortNoteOn(short_on), shortNoteOff(short_off)});
+            const auto reference = renderShortNoteMidi(psg, rate, offline, 128,
+                {shortNoteOn(tick_host), shortNoteOff(2 * tick_host)});
+            const auto context = std::to_string(rate) + "Hz offline=" + std::to_string(offline)
+                + " source_on=" + std::to_string(hostFrameToEngineFrame(short_on, rate))
+                + " source_off=" + std::to_string(hostFrameToEngineFrame(short_off, rate));
+            checkShortNotePcm(actual, reference, 1600, context.c_str());
+            const auto ordinary = renderShortNoteMidi(psg, rate, offline, 128,
+                {shortNoteOn(short_on), shortNoteOff(tick_host + short_off)});
+            checkShortNotePcm(ordinary, reference, 1600, (context + " already_started").c_str());
+            require(actual.idle, "the mapped short note has no pending layer or release after completion");
+            const auto cancelled = renderShortNoteMidi(psg, rate, offline, 128,
+                {shortNoteOn(short_on), shortNoteOff(short_on)});
+            const auto silence = renderShortNoteMidi(psg, rate, offline, 128, {});
+            checkShortNotePcm(cancelled, silence, 0, (context + " same_frame").c_str());
+        }
+    }
+}
+
+void testVst3ShortNoteReplacementAndCancellation() {
+    using namespace mgstc::engine;
+    const auto psg = shortNoteTimbre(TimbreSource::Psg);
+    constexpr auto rate = 48'000;
+    const auto silence = renderShortNoteMidi(psg, rate, false, 256, {});
+    const auto replacement = renderShortNoteMidi(psg, rate, false, 256,
+        {shortNoteOn(800, 67), shortNoteOff(2400, 67)});
+    const auto retrigger = renderShortNoteMidi(psg, rate, false, 256,
+        {shortNoteOn(100), shortNoteOff(200), shortNoteOn(200, 67), shortNoteOff(2350, 67)});
+    checkShortNotePcm(retrigger, replacement, 1600, "Off-On replacement clears the previous deferred Off");
+
+    auto mono = psg;
+    auto second = mono.layers.front();
+    second.channel = 1;
+    mono.layers.push_back(second);
+    require(buildCompositePlaybackPlan(mono).voice_capacity == 1, "force a real steal on the second Note On");
+    const auto stolen = renderShortNoteMidi(mono, rate, false, 256,
+        {shortNoteOn(100), shortNoteOn(200, 67), shortNoteOff(2350, 67)});
+    const auto mono_reference = renderShortNoteMidi(mono, rate, false, 256,
+        {shortNoteOn(800, 67), shortNoteOff(2400, 67)});
+    checkShortNotePcm(stolen, mono_reference, 1600, "mono steal cancels the unstarted note");
+
+    const auto duplicate_off = renderShortNoteMidi(psg, rate, false, 256,
+        {shortNoteOn(100), shortNoteOff(200), shortNoteOff(210)});
+    const auto single_off = renderShortNoteMidi(psg, rate, false, 256,
+        {shortNoteOn(800), shortNoteOff(1600)});
+    checkShortNotePcm(duplicate_off, single_off, 1600, "duplicate Note Off does not cancel a protected onset");
+
+    for (const bool hard : {false, true}) {
+        const auto stop = hard ? juce::MidiMessage::allSoundOff(1) : juce::MidiMessage::allNotesOff(1);
+        const auto cancelled = renderShortNoteMidi(psg, rate, false, 256,
+            {shortNoteOn(100), shortNoteOff(200), {300, stop}});
+        checkShortNotePcm(cancelled, silence, 0, hard ? "All Sound Off" : "All Notes Off");
+        require(cancelled.idle, "stop clears the protected pending onset and off");
+    }
+
+    for (bool zero_length : {true, false}) {
+        ProgramMetricHost timer;
+        const auto opll = shortNoteTimbre(TimbreSource::Opll);
+        require(timer.processor.replacePluginState(documentFrom(opll, 0, {})), "load OPLL cancellation fixture");
+        timer.processor.prepareToPlay(rate, 256);
+        Access::keyoffSeconds(timer.processor, 1);
+        timer.noteOn(60, 100);
+        timer.noteOff(60, zero_length ? 100 : 200);
+        require(timer.render() == 0.0, "no premature OPLL onset");
+        const auto track = Access::plan(timer.processor).physicalTrack(0, 0);
+        if (!zero_length) {
+            require(Access::keyoffDue(timer.processor, track) != 0, "a protected short note arms the deadline");
+            timer.midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+            require(timer.render() == 0.0, "All Notes Off cancels before OPLL onset");
+        }
+        require(Access::keyoffDue(timer.processor, track) == 0 && !Access::hasRealtimeWork(timer.processor),
+            "no OPLL deadline or pending work survives cancellation");
+    }
+
+    auto pair = psg;
+    pair.layers.push_back(shortNoteTimbre(TimbreSource::Scc).layers.front());
+    const auto both = renderShortNoteMidi(pair, rate, false, 256,
+        {shortNoteOn(100), shortNoteOff(200)});
+    const auto both_reference = renderShortNoteMidi(pair, rate, false, 256,
+        {shortNoteOn(800), shortNoteOff(1600)});
+    checkShortNotePcm(both, both_reference, 1600, "simultaneous PSG and SCC");
+    require(both.idle, "both tracks execute their own pending off");
+
+    ProgramMetricHost switched;
+    require(switched.processor.replacePluginState(documentFrom(psg, 0, {})), "load initial short note program");
+    switched.processor.prepareToPlay(rate, 256);
+    switched.noteOn(60, 100);
+    switched.noteOff(60, 200);
+    require(switched.render() == 0.0 && Access::hasRealtimeWork(switched.processor),
+        "the old Program has an unstarted short note");
+    require(switched.processor.replacePluginState(documentFrom(pair, 0, {})), "replace before the first onset");
+    for (int i = 0; i < 12; ++i)
+        require(switched.render() == 0.0, "the former Program's note must never start");
+    require(!Access::hasRealtimeWork(switched.processor), "no deferred work crosses Program generations");
+
+    auto delayed = psg;
+    auto& layer = delayed.layers.front();
+    layer.start_delay_form = StartDelayForm::AbsoluteTicks;
+    layer.start_delay_value = 1;
+    const int due = 100 + static_cast<int>(delayMillisecondsToEngineFrames(
+        startDelayMilliseconds(layer.start_delay_form, layer.start_delay_value, delayed.playback_tempo)));
+    require(due > 100 && due + 1 < 4096 && due % 800 != 0,
+        "choose a delay whose due frame precedes the next ENV tick");
+    const auto before_due = renderShortNoteMidi(delayed, rate, false, 256,
+        {shortNoteOn(100), shortNoteOff(due)});
+    checkShortNotePcm(before_due, silence, 0, "same-frame delayed layer cancellation");
+    const auto after_due = renderShortNoteMidi(delayed, rate, false, 256,
+        {shortNoteOn(100), shortNoteOff(due + 1)});
+    checkShortNotePcm(after_due, silence, 0, "already due delayed layer remains outside the immediate-note policy");
+}
+
 void testRateReleaseAllowsAudition() {
     using namespace mgstc::engine;
     using mgstc::plugin::PluginStateDocument;
@@ -10858,6 +11167,8 @@ int main() {
         testVst3ProgramMetrics();
         testSequenceFaultQuarantinesVst3Layer();
         testRateReleaseAllowsAudition();
+        testVst3ShortNoteMinimumTick();
+        testVst3ShortNoteReplacementAndCancellation();
         testProgramAutomationTechnicalProbes();
         testOverdueMappedEventsKeepOrderAndDoNotStick();
         testExactFrameStillConsumedAndFutureStaysQueued();

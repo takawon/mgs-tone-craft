@@ -258,14 +258,15 @@ bool RuntimeSession::setPsgToneNoise(
 
 bool RuntimeSession::queueNoteOn(
     std::uint8_t track,
-    std::uint8_t midi_note) noexcept {
+    std::uint8_t midi_note, bool immediate) noexcept {
     NotePitch pitch{};
     if (track >= kTrackCount || sequenceFaulted(track) || !notePitch(midi_note, pitch)) {
         return false;
     }
     current_notes_[track] = midi_note;
-    audition_track_running_[track] = true;
-    pending_keys_[track] = PendingKey::On;
+    // A cancelled direct note on an idle track must not start a release.
+    if (!immediate) audition_track_running_[track] = true;
+    pending_keys_[track] = immediate ? PendingKey::ImmediateOn : PendingKey::On;
     return true;
 }
 
@@ -278,15 +279,40 @@ bool RuntimeSession::queueKeyOn(std::uint8_t track) noexcept {
     return true;
 }
 
-bool RuntimeSession::queueKeyOff(std::uint8_t track) noexcept {
+bool RuntimeSession::queueKeyOff(
+    std::uint8_t track, bool preserve_pending_on) noexcept {
     if (track >= kTrackCount) {
         return false;
     }
     if (sequenceFaulted(track)) {
         return true;  // Already isolated; any failed mute remains pending.
     }
-    pending_keys_[track] = PendingKey::Off;
+    auto& key = pending_keys_[track];
+    if (key == PendingKey::OnThenOff) return true;
+    if (key == PendingKey::ImmediateOn) {
+        if (preserve_pending_on && !force_mute_pending_[track]) {
+            key = PendingKey::OnThenOff;
+            return true;
+        }
+        if (!audition_track_running_[track]) {
+            key = PendingKey::None;
+            return true;
+        }
+    }
+    key = PendingKey::Off;
     return true;
+}
+
+std::uint32_t RuntimeSession::cancelPendingShortNotes(std::uint32_t track_mask) noexcept {
+    std::uint32_t cancelled = 0;
+    for (std::uint8_t track = 0; track < kTrackCount; ++track) {
+        const auto bit = 1U << track;
+        if ((track_mask & bit) && pendingShortNote(track)) {
+            pending_keys_[track] = audition_track_running_[track] ? PendingKey::Off : PendingKey::None;
+            cancelled |= bit;
+        }
+    }
+    return cancelled;
 }
 
 bool RuntimeSession::forceMuteTrack(std::uint8_t track) noexcept {
@@ -411,6 +437,9 @@ TickResult RuntimeSession::processTick() {
             }
             continue;
         }
+        const bool short_note = pendingShortNote(track);
+        const bool start = pending_keys_[track] == PendingKey::On
+            || pending_keys_[track] == PendingKey::ImmediateOn || short_note;
         if (force_mute_pending_[track]) {
             force_mute_pending_[track] = false;
             if (track < 3) retired_psg_rate_[track] = false;
@@ -420,7 +449,7 @@ TickResult RuntimeSession::processTick() {
                 sequence_key_off_[track] = true;
             }
             if (pending_keys_[track] == PendingKey::Off
-                || pending_keys_[track] == PendingKey::On
+                || start
                 || audition_track_running_[track]) {
                 pending_keys_[track] = PendingKey::Off;
             }
@@ -467,7 +496,7 @@ TickResult RuntimeSession::processTick() {
             continue;
         }
         if (track < 3 && retired_psg_rate_[track]) {
-            if (pending_keys_[track] == PendingKey::On) {
+            if (start) {
                 retired_psg_rate_[track] = false;
             } else if (!psg_modes_[track].hardwareEnabled()) {
                 // A sibling's y write can reopen R8-R10. Restore only the
@@ -492,7 +521,8 @@ TickResult RuntimeSession::processTick() {
             && !key_off_decay_active_[track]) {
             continue;
         }
-        if (pending_keys_[track] == PendingKey::On) {
+        if (start) {
+            audition_track_running_[track] = true;
             sequence_key_off_[track] = false;
             key_off_decay_active_[track] = false;
             key_off_decay_progress_[track] = 0;
@@ -732,7 +762,8 @@ TickResult RuntimeSession::processTick() {
                 }
             }
         }
-        pending_keys_[track] = PendingKey::None;
+        // A replacement On can still supersede this Off before the next tick.
+        pending_keys_[track] = short_note ? PendingKey::Off : PendingKey::None;
 
         if (key_off_decay_active_[track]) {
             const auto write = stepSequenceKeyOffDecay(

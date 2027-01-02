@@ -40,10 +40,12 @@ struct RenderResult {
     }
 };
 
-// Runs on the render thread when a tick first latches one or more faults.
-struct SequenceFaultObserver {
+// These callbacks run on the render thread. after_writes runs after a
+// successful tick batch and before its first audio sample.
+struct RenderTickObserver {
     void* context{};
-    void (*notify)(void*, std::uint32_t, SpectrumCapture*) noexcept{};
+    void (*sequence_fault)(void*, std::uint32_t, SpectrumCapture*) noexcept{};
+    void (*after_writes)(void*, std::uint32_t, SpectrumCapture*) noexcept{};
 };
 
 struct OpllScopeFrame {
@@ -129,7 +131,7 @@ public:
     }
 
     [[nodiscard]] bool queueNoteOn(std::uint8_t track, std::uint8_t midi_note,
-        std::optional<std::uint64_t> output_token = {}) noexcept;
+        std::optional<std::uint64_t> output_token = {}, bool immediate = false) noexcept;
 
     [[nodiscard]] const TickClock& clock() const noexcept {
         return clock_;
@@ -149,6 +151,7 @@ public:
     // Queued NoteOn is applied at the next runtime tick. Do not publish its
     // new display identity over samples from the preceding physical voice.
     void awaitScopeNoteOn(std::uint8_t track) noexcept;
+    void cancelScopeNoteOn(std::uint32_t tracks) noexcept;
     void resetScopeCapture() noexcept {
         opll_scope_position_ = 0;
         opll_scope_ready_ = false;
@@ -168,7 +171,7 @@ public:
     [[nodiscard]] RenderResult render(
         std::span<float> interleaved_stereo,
         SpectrumCapture* capture = nullptr,
-        SequenceFaultObserver observer = {}) noexcept;
+        RenderTickObserver observer = {}) noexcept;
 
     // Set only while editing an inactive program; physical voices map to UI channels.
     void setSpectrumChannelMap(const SpectrumChannelMap& map) noexcept { spectrum_channel_map_ = map; }
